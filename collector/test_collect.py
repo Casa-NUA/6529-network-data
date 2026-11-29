@@ -419,7 +419,7 @@ class SignNames(unittest.TestCase):
         root = tempfile.mkdtemp()
         try:
             for n in ("network.json", "history.json", "awards.json", "releases.json", "releases.json.sig",
-                      "health.json", "health.json.tmp", "blockdays.json", "blockdays.json.tmp",
+                      "health.json", "health.json.tmp", "blockdays.json", "blockdays.json.tmp", "awarddays.json",
                       "own.json", "days/index.json",
                       "days/20771.json", "days/x.json", "days/20771.json.tmp", "cycles/20771.json",
                       "other/1.json"):
@@ -428,7 +428,7 @@ class SignNames(unittest.TestCase):
                 with open(p, "w") as f:
                     f.write("{}")
             self.assertEqual(sign.data_files(root), [
-                "awards.json", "blockdays.json", "health.json", "history.json", "network.json", "releases.json",
+                "awarddays.json", "awards.json", "blockdays.json", "health.json", "history.json", "network.json", "releases.json",
                 "cycles/20771.json",
                 "days/20771.json", "days/index.json"])
             shutil.rmtree(os.path.join(root, "days"))
@@ -694,6 +694,108 @@ def chain_store(root, last, maker, slot_ms=30000, days_back=4, first=1):
             parent = r
     head = {"root": "0x" + parent.hex(), "height": last, "slot": last, "time": t}
     return start, head, own
+
+
+E18 = 10 ** 18
+
+
+def ad_key(acct, total=None, blocks_part=None, blocks=None, votes=None):
+    paid = None if total is None else {"award": {"total": str(total), "blocks_part": str(blocks_part),
+                                                 "votes_part": str(total - blocks_part)}}
+    return {"rank": 1, "key_id": "0x" + "9" * 64, "key_code": "0000000a", "account": acct,
+            "blocks": blocks, "votes": votes, "votes_zero_weight": 0, "vote_weight": "7",
+            "paid": paid, "paid_for": None}
+
+
+def ad_routes():
+    def day(d, total, rec, final=True, state="settled"):
+        return {"day": d, "state": state, "final": final, "slots": 2880, "blocks": 10,
+                "paid": None if total is None else {"award": {"total": str(total), "blocks_part": "0",
+                                                               "votes_part": str(total)}},
+                "recorded": {"awards": "all", "blocks": rec, "votes": rec}}
+    return {
+        # newest first, paged by `to`
+        "awards/network/days?limit=64": {"first_day": 20769, "head_day": 20772, "next_to": 20769, "days": [
+            day(20772, None, "all", final=False, state="open"), day(20771, 3 * E18, "all", final=False),
+            day(20770, 2 * E18, "none")]},
+        "awards/network/days?limit=64&to=20769": {"next_to": None, "days": [day(20769, E18, "none")]},
+        "awards/network/day/20769?limit=1000": {"day": 20769, "keys": [ad_key(W1, E18, E18 // 2)],
+                                                "next_after": None},
+        # W1 has two keys (summed before rounding: 0.004 + 0.004 = 0.01); W3 is not validating today
+        "awards/network/day/20770?limit=1000": {"day": 20770, "keys": [
+            ad_key(W1, 4 * 10 ** 15, 10 ** 15), ad_key(W1, 4 * 10 ** 15, 10 ** 15), ad_key(W3, E18, 0)],
+            "next_after": None},
+        "awards/network/day/20771?limit=1000": {"day": 20771, "keys": [
+            ad_key(W2, 1234567 * 10 ** 13, 10 ** 16, blocks=2, votes=9)], "next_after": None},
+    }
+
+
+class AwardDays(unittest.TestCase):
+    """build_awarddays: awarddays.json, every settled past day."""
+
+    def setUp(self):
+        collect._dropped.clear()
+        self.real_get = collect.get
+
+    def tearDown(self):
+        collect.get = self.real_get
+
+    def build(self, r=None, st=None, have_file=False, now=NOW):
+        node = FakeNode(ad_routes() if r is None else r)
+        collect.get = node
+        st = {} if st is None else st
+        return collect.build_awarddays("x", CHAIN, [W1, W2], now, st, have_file), st, node
+
+    def test_file(self):
+        (out, why), st, _ = self.build()
+        self.assertIsNone(why)
+        self.assertEqual((out["day"], out["first_day"], out["days"]), (20772, 20769, [20769, 20770, 20771]))
+        self.assertEqual((out["currency"], out["scale"]), ("$fake6529", 2))
+        self.assertEqual(out["totals"], [100, 200, 300])
+        acc = {a["wallet"]: a for a in out["accounts"]}
+        self.assertEqual(set(acc), {W1, W2})                         # W3 not validating: totals only
+        self.assertEqual(acc[W1]["awards"], [100, 1, 0])             # summed, then rounded half up
+        self.assertEqual(acc[W1]["blocks_parts"], [50, 0, 0])
+        self.assertEqual(acc[W2]["awards"], [0, 0, 1235])            # 12.34567 -> 12.35
+        # counts only for a day recorded in full; absent account then counts 0
+        self.assertEqual(acc[W2]["blocks"], [None, None, 2])
+        self.assertEqual(acc[W1]["votes"], [None, None, 0])
+        self.assertFalse(st["awarddays"]["final"])                   # 20771 not final yet
+        self.assertEqual(set(st["awarddays"]["days"]), {"20769", "20770"})
+        json.dumps(out)
+
+    def test_cache_and_due(self):
+        (_, _), st, _ = self.build()
+        (out, why), st, node = self.build(st=st, have_file=True)      # same day, within the hour
+        self.assertEqual((out, why), (None, None))
+        self.assertEqual(node.asked, [])
+        (out, _), st, node = self.build(st=st, have_file=True, now=NOW + 3600)
+        self.assertIsNotNone(out)
+        self.assertFalse(any("day/20769" in p or "day/20770" in p for p in node.asked))  # final days kept
+        self.assertTrue(any("day/20771" in p for p in node.asked))
+        (out, _), _, _ = self.build(st=st, have_file=False)          # file gone: rebuilt
+        self.assertIsNotNone(out)
+
+    def test_fail_closed(self):
+        r = ad_routes()
+        r["awards/network/day/20770?limit=1000"] = {"day": 99, "keys": []}
+        (out, why), st, _ = self.build(r)
+        self.assertIsNone(out)
+        self.assertIn("20770", why)
+        self.assertNotIn("awarddays", st)
+        r = ad_routes()
+        r["awards/network/days?limit=64&to=20769"]["next_to"] = 20769     # paging loop
+        (out, why), _, _ = self.build(r)
+        self.assertIsNone(out)
+        c = dict(CHAIN, currency={"symbol": "$fake6529", "decimals": 1})
+        collect.get = FakeNode(ad_routes())
+        self.assertEqual(collect.build_awarddays("x", c, [W1], NOW, {}, False)[0], None)
+
+    def test_cents(self):
+        self.assertEqual(collect._cents("5" + "0" * 15, 18), 1)
+        self.assertEqual(collect._cents("4" + "0" * 15, 18), 0)
+        self.assertIsNone(collect._cents("-1", 18))
+        self.assertIsNone(collect._cents("1", 1))
 
 
 class BlockDays(unittest.TestCase):

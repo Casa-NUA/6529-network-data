@@ -1496,6 +1496,138 @@ def build_awards(api, chain, state, now, wallets=None):
     }
 
 
+# ---- Awards per account per past day (awarddays.json) ------------------------------
+# awards.json carries the last AWARD_DAYS days; this file carries every SETTLED past chain day
+# the node lists (from the chain's first day, at most AWARDDAYS_MOST, the newest), so the app's
+# Account page can scroll its award bars back in time (Hugo, 28 Nov 2026), like blockdays.json.
+# Read from the same node routes as awards.json (awards/network/days, paged by `to`, and
+# awards/network/day/{d}, see award_day), summed per account the same way.
+#
+# File: {"day": <head chain day when built; NOT included>, "first_day", "days": [ascending,
+# settled days before "day"; a day the node does not list as settled is left out, never
+# invented], "currency", "scale": 2, "totals": [the network's award per day], "accounts":
+# [{"wallet", "awards": [...], "blocks_parts": [...], "votes_parts": [...], "blocks": [...],
+# "votes": [...]}]}. Amounts are whole hundredths of the currency (cents: the app shows two
+# decimals), rounded half up from the node's 10^-decimals units, summed per account before
+# rounding. An account absent from a day earned 0 that day. "blocks" / "votes" (the
+# account's own counts) are null for a day this node did not record in full: as in
+# awards.json, partial counts would hint at when this node started recording. Listed: the
+# accounts validating today (validators.json) with any award in these days; others count in
+# "totals" only.
+#
+# Kept in the state file ("awarddays"): each day's per-account cents, so a day is read from
+# the node only once after it is settled and final. Built when the file is missing, the head day
+# changed, or at most once an hour while a listed day is not yet final. No generated_unix: the
+# text stays the same within a day. Any failure leaves the old file as it is.
+AWARDDAYS_MOST = 400
+AWARDDAYS_RETRY_S = 3600
+_AWD_PAGE = 64                         # the node's largest page for awards/network/days
+
+
+def _cents(units, decimals):
+    """Node units (10^-decimals) to whole hundredths, half up; None if not a whole number."""
+    if not (isinstance(units, str) and _NUM.match(units)) or not _req_int(decimals) or decimals < 2:
+        return None
+    q = 10 ** (decimals - 2)
+    return (int(units) + q // 2) // q
+
+
+def awarddays_due(state, day, now, have_file):
+    st = state.get("awarddays")
+    if not have_file or not isinstance(st, dict) or st.get("day") != day:
+        return True
+    if st.get("final") is True:
+        return False
+    built = st.get("unix")
+    return not (isinstance(built, int) and 0 <= now - built < AWARDDAYS_RETRY_S)
+
+
+def build_awarddays(api, chain, roster_wallets, now, state, have_file):
+    """(payload or None, why skipped or None). `state["awarddays"]` is updated when built."""
+    day = _head_day(chain)
+    cur = (chain or {}).get("currency") or {}
+    decimals = cur.get("decimals")
+    if not _req_int(day):
+        return None, "no head day"
+    if not _req_int(decimals) or decimals < 2:
+        return None, "currency decimals unknown"
+    if not awarddays_due(state, day, now, have_file):
+        return None, None
+    rows, to = [], None
+    for _ in range(AWARDDAYS_MOST // _AWD_PAGE + 2):
+        page = get(api, "awards/network/days?limit=%d%s" % (_AWD_PAGE, "" if to is None else "&to=%d" % to))
+        got = page.get("days") if isinstance(page, dict) else None
+        if not isinstance(got, list):
+            return None, "awards days list unreadable"
+        rows += [r for r in got if isinstance(r, dict) and _req_int(r.get("day"))]
+        nxt = page.get("next_to")
+        if nxt is None or len(rows) >= AWARDDAYS_MOST + 2:
+            break
+        if not _req_int(nxt) or (to is not None and nxt >= to):
+            return None, "awards days paging unexpected"
+        to = nxt
+    by_day = {}
+    for r in rows:
+        by_day.setdefault(r["day"], r)
+    settled = sorted(d for d, r in by_day.items() if d < day and r.get("state") == "settled")[-AWARDDAYS_MOST:]
+    if not settled:
+        return None, "no settled past day yet"
+    st = state.get("awarddays")
+    kept = st.get("days") if isinstance(st, dict) and isinstance(st.get("days"), dict) else {}
+    if not (isinstance(st, dict) and st.get("decimals") == decimals):
+        kept = {}
+    have, keep = {}, {}
+    for d in settled:
+        c = kept.get(str(d))
+        if not (isinstance(c, dict) and c.get("final") is True and isinstance(c.get("accounts"), dict)
+                and _req_int(c.get("total"))):
+            rec = award_day(api, by_day[d])
+            if rec is None or rec.get("award_total") is None:
+                return None, "day %d unreadable" % d
+            total = _cents(rec["award_total"], decimals)
+            if total is None:
+                return None, "day %d total unreadable" % d
+            accts = {}
+            for a in rec["accounts"]:
+                aw = a.get("award") or {}
+                t, b, v = (_cents(aw.get(f), decimals) for f in ("total", "blocks_part", "votes_part"))
+                if t is None or b is None or v is None:
+                    continue
+                accts[a["wallet"].lower()] = [t, b, v, a.get("blocks"), a.get("votes")]
+            c = {"final": rec.get("final") is True, "total": total, "accounts": accts}
+        have[d] = c
+        if c["final"]:
+            keep[str(d)] = c
+    known = set(roster_wallets)
+    listed = sorted(w for w in set().union(*[set(have[d]["accounts"]) for d in settled])
+                    if w in known and clean(w, WALLET) is not _BAD
+                    and any(have[d]["accounts"].get(w, [0])[0] for d in settled))
+    def col(w, i, zero_counts):
+        out = []
+        for d in settled:
+            x = have[d]["accounts"].get(w)
+            if x is None:
+                out.append(0 if (i < 3 or zero_counts(d)) else None)
+            else:
+                out.append(x[i] if _req_int(x[i]) else None)
+        return out
+
+    # A day whose counts are withheld (not recorded in full) shows null for an absent account too.
+    def counted(d):
+        return any(_req_int(x[3]) or _req_int(x[4]) for x in have[d]["accounts"].values())
+    out = {
+        "day": day, "first_day": settled[0], "days": settled,
+        "currency": cur.get("symbol"), "scale": 2,
+        "totals": [have[d]["total"] for d in settled],
+        "accounts": [{"wallet": w, "awards": col(w, 0, counted), "blocks_parts": col(w, 1, counted),
+                      "votes_parts": col(w, 2, counted), "blocks": col(w, 3, counted),
+                      "votes": col(w, 4, counted)} for w in listed],
+    }
+    state["awarddays"] = {"day": day, "decimals": decimals, "unix": now,
+                          "final": all(have[d]["final"] for d in settled), "days": keep}
+    return out, None
+
+
 # ---- health.json (each machine's vote "pulse", minute by minute, the last 24 hours) ---
 # For every validating machine: in which minutes of the last 24 h its key cast at least one
 # chain vote. From the same node route as awards.json `live`:
@@ -2529,6 +2661,19 @@ def main():
         print("awards.json not written: %s" % type(e).__name__, file=sys.stderr)
     if awards:
         write_json(os.path.join(out, "awards.json"), awards)
+    # Awards per account per settled past day (see build_awarddays). Optional: built only
+    # when due, and any failure leaves the old file as it is.
+    try:
+        ad_path = os.path.join(out, "awarddays.json")
+        awarddays, why = build_awarddays(a.api, chain, [x["wallet"].lower() for x in vals["accounts"]],
+                                         int(time.time()), state, os.path.isfile(ad_path)) \
+            if (chain and vals) else (None, None)
+        if why:
+            print("awarddays.json not written: %s" % why, file=sys.stderr)
+        if awarddays:
+            write_json(ad_path, awarddays)
+    except Exception as e:             # never let this optional file stop the others
+        print("awarddays.json not written: %s" % type(e).__name__, file=sys.stderr)
     # The minutes each machine voted in, last 24 h (see build_health). Optional, like blocks.json.
     health = None
     try:
