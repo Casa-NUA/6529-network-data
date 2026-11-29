@@ -1497,30 +1497,35 @@ def build_awards(api, chain, state, now, wallets=None):
 
 
 # ---- Awards per account per past day (awarddays.json) ------------------------------
-# awards.json carries the last AWARD_DAYS days; this file carries every SETTLED past chain day
-# the node lists (from the chain's first day, at most AWARDDAYS_MOST, the newest), so the app's
-# Account page can scroll its award bars back in time (Hugo, 28 Nov 2026), like blockdays.json.
-# Read from the same node routes as awards.json (awards/network/days, paged by `to`, and
-# awards/network/day/{d}, see award_day), summed per account the same way.
+# awards.json carries the last AWARD_DAYS days; this file carries the SETTLED past chain days
+# the node lists, back to the chain's first day while the file stays under AWARDDAYS_BYTES
+# (the newest days are kept when it would not), so the app's Account page can scroll its award
+# bars back in time (Hugo, 28 Nov 2026), like blockdays.json. Read from the same node routes as
+# awards.json (awards/network/days, paged by `to`, and awards/network/day/{d}, see award_day),
+# summed per account the same way.
 #
 # File: {"day": <head chain day when built; NOT included>, "first_day", "days": [ascending,
-# settled days before "day"; a day the node does not list as settled is left out, never
-# invented], "currency", "scale": 2, "totals": [the network's award per day], "accounts":
-# [{"wallet", "awards": [...], "blocks_parts": [...], "votes_parts": [...], "blocks": [...],
-# "votes": [...]}]}. Amounts are whole hundredths of the currency (cents: the app shows two
-# decimals), rounded half up from the node's 10^-decimals units, summed per account before
-# rounding. An account absent from a day earned 0 that day. "blocks" / "votes" (the
-# account's own counts) are null for a day this node did not record in full: as in
-# awards.json, partial counts would hint at when this node started recording. Listed: the
+# settled days before "day"; a day not listed as settled, or with an account whose award is
+# not readable, is left out, never invented], "currency", "scale": 2, "totals": [the network's
+# award per day], "accounts": [{"wallet", "awards": [...], "blocks_parts": [...]}]}. Amounts
+# are whole hundredths of the currency (the app shows two decimals), rounded half up from the
+# node's 10^-decimals units, after summing the account's keys; the votes part is awards minus
+# blocks_parts. An account absent from a day earned 0 that day. No per-account counts: they
+# would hint at when this node started recording (awards.json keeps them for its own days,
+# under the same rule), and they would make the file several times bigger. Listed: the
 # accounts validating today (validators.json) with any award in these days; others count in
 # "totals" only.
 #
-# Kept in the state file ("awarddays"): each day's per-account cents, so a day is read from
-# the node only once after it is settled and final. Built when the file is missing, the head day
-# changed, or at most once an hour while a listed day is not yet final. No generated_unix: the
-# text stays the same within a day. Any failure leaves the old file as it is.
+# Kept in the state file ("awarddays"): each settled-and-final day's per-account cents, so a
+# day is read from the node only once; kept also when a build stops half way. Built when the
+# file is missing, the head day changed, or at most once an hour while a day is not yet final
+# or after a failed build. No generated_unix: the text stays the same within a day. Any
+# failure leaves the old file as it is.
 AWARDDAYS_MOST = 400
 AWARDDAYS_RETRY_S = 3600
+# The file's ceiling (the data Worker takes up to 1.9 MB a file, sign.py WORKER_MAX_ENTRY, and
+# the apps download it whenever the Account page opens): oldest days are dropped to stay under.
+AWARDDAYS_BYTES = 1_200_000
 _AWD_PAGE = 64                         # the node's largest page for awards/network/days
 
 
@@ -1534,7 +1539,12 @@ def _cents(units, decimals):
 
 def awarddays_due(state, day, now, have_file):
     st = state.get("awarddays")
-    if not have_file or not isinstance(st, dict) or st.get("day") != day:
+    if not isinstance(st, dict):
+        return True
+    failed = st.get("failed_unix")
+    if isinstance(failed, int) and st.get("failed_day") == day and 0 <= now - failed < AWARDDAYS_RETRY_S:
+        return False                   # a build failed this hour: wait, even without a file
+    if not have_file or st.get("day") != day:
         return True
     if st.get("final") is True:
         return False
@@ -1542,89 +1552,115 @@ def awarddays_due(state, day, now, have_file):
     return not (isinstance(built, int) and 0 <= now - built < AWARDDAYS_RETRY_S)
 
 
+def _awarddays_fit(out):
+    """Drop the oldest days until the file (as write_json writes it) is under AWARDDAYS_BYTES."""
+    def size(o):
+        return len(json.dumps(o, separators=(",", ":"), sort_keys=True))
+    while out["days"] and size(out) > AWARDDAYS_BYTES:
+        n = len(out["days"])
+        cut = max(1, n - int(n * AWARDDAYS_BYTES / size(out)))
+        out["days"] = out["days"][cut:]
+        out["totals"] = out["totals"][cut:]
+        for a in out["accounts"]:
+            a["awards"] = a["awards"][cut:]
+            a["blocks_parts"] = a["blocks_parts"][cut:]
+        out["accounts"] = [a for a in out["accounts"] if any(a["awards"])]
+    if out["days"]:
+        out["first_day"] = out["days"][0]
+    return out if out["days"] else None
+
+
 def build_awarddays(api, chain, roster_wallets, now, state, have_file):
-    """(payload or None, why skipped or None). `state["awarddays"]` is updated when built."""
+    """(payload or None, why skipped or None). `state["awarddays"]` is updated."""
     day = _head_day(chain)
     cur = (chain or {}).get("currency") or {}
     decimals = cur.get("decimals")
+    start_day = (chain or {}).get("start_day")
     if not _req_int(day):
         return None, "no head day"
     if not _req_int(decimals) or decimals < 2:
         return None, "currency decimals unknown"
     if not awarddays_due(state, day, now, have_file):
         return None, None
+    st = state.get("awarddays")
+    st = st if isinstance(st, dict) else {}
+    kept = st.get("days") if isinstance(st.get("days"), dict) else {}
+    # Another currency or another chain: the kept days are not this chain's.
+    if st.get("decimals") != decimals or st.get("start_day") != start_day:
+        kept = {}
+    keep = {}
+
+    def fail(why):
+        state["awarddays"] = dict(st, decimals=decimals, start_day=start_day, days=dict(kept, **keep),
+                                  failed_unix=now, failed_day=day)
+        return None, why
     rows, to = [], None
     for _ in range(AWARDDAYS_MOST // _AWD_PAGE + 2):
         page = get(api, "awards/network/days?limit=%d%s" % (_AWD_PAGE, "" if to is None else "&to=%d" % to))
         got = page.get("days") if isinstance(page, dict) else None
         if not isinstance(got, list):
-            return None, "awards days list unreadable"
+            return fail("awards days list unreadable")
         rows += [r for r in got if isinstance(r, dict) and _req_int(r.get("day"))]
         nxt = page.get("next_to")
         if nxt is None or len(rows) >= AWARDDAYS_MOST + 2:
             break
         if not _req_int(nxt) or (to is not None and nxt >= to):
-            return None, "awards days paging unexpected"
+            return fail("awards days paging unexpected")
         to = nxt
     by_day = {}
     for r in rows:
         by_day.setdefault(r["day"], r)
     settled = sorted(d for d, r in by_day.items() if d < day and r.get("state") == "settled")[-AWARDDAYS_MOST:]
     if not settled:
-        return None, "no settled past day yet"
-    st = state.get("awarddays")
-    kept = st.get("days") if isinstance(st, dict) and isinstance(st.get("days"), dict) else {}
-    if not (isinstance(st, dict) and st.get("decimals") == decimals):
-        kept = {}
-    have, keep = {}, {}
+        return fail("no settled past day yet")
+    have = {}
     for d in settled:
         c = kept.get(str(d))
         if not (isinstance(c, dict) and c.get("final") is True and isinstance(c.get("accounts"), dict)
                 and _req_int(c.get("total"))):
             rec = award_day(api, by_day[d])
             if rec is None or rec.get("award_total") is None:
-                return None, "day %d unreadable" % d
+                return fail("day %d unreadable" % d)
             total = _cents(rec["award_total"], decimals)
             if total is None:
-                return None, "day %d total unreadable" % d
-            accts = {}
+                return fail("day %d total unreadable" % d)
+            accts, odd = {}, False
             for a in rec["accounts"]:
                 aw = a.get("award") or {}
-                t, b, v = (_cents(aw.get(f), decimals) for f in ("total", "blocks_part", "votes_part"))
-                if t is None or b is None or v is None:
-                    continue
-                accts[a["wallet"].lower()] = [t, b, v, a.get("blocks"), a.get("votes")]
+                t, b = _cents(aw.get("total"), decimals), _cents(aw.get("blocks_part"), decimals)
+                if t is None or b is None or b > t:
+                    odd = True             # one account's award unknown: the day is left out
+                    break
+                accts[a["wallet"].lower()] = [t, b]
+            if odd:
+                continue
             c = {"final": rec.get("final") is True, "total": total, "accounts": accts}
         have[d] = c
         if c["final"]:
             keep[str(d)] = c
+    days = [d for d in settled if d in have]
+    if not days:
+        return fail("no readable settled day")
     known = set(roster_wallets)
-    listed = sorted(w for w in set().union(*[set(have[d]["accounts"]) for d in settled])
+    listed = sorted(w for w in set().union(*[set(have[d]["accounts"]) for d in days])
                     if w in known and clean(w, WALLET) is not _BAD
-                    and any(have[d]["accounts"].get(w, [0])[0] for d in settled))
-    def col(w, i, zero_counts):
-        out = []
-        for d in settled:
-            x = have[d]["accounts"].get(w)
-            if x is None:
-                out.append(0 if (i < 3 or zero_counts(d)) else None)
-            else:
-                out.append(x[i] if _req_int(x[i]) else None)
-        return out
-
-    # A day whose counts are withheld (not recorded in full) shows null for an absent account too.
-    def counted(d):
-        return any(_req_int(x[3]) or _req_int(x[4]) for x in have[d]["accounts"].values())
-    out = {
-        "day": day, "first_day": settled[0], "days": settled,
+                    and any(have[d]["accounts"].get(w, [0])[0] for d in days))
+    out = _awarddays_fit({
+        "day": day, "first_day": days[0], "days": days,
         "currency": cur.get("symbol"), "scale": 2,
-        "totals": [have[d]["total"] for d in settled],
-        "accounts": [{"wallet": w, "awards": col(w, 0, counted), "blocks_parts": col(w, 1, counted),
-                      "votes_parts": col(w, 2, counted), "blocks": col(w, 3, counted),
-                      "votes": col(w, 4, counted)} for w in listed],
-    }
-    state["awarddays"] = {"day": day, "decimals": decimals, "unix": now,
-                          "final": all(have[d]["final"] for d in settled), "days": keep}
+        "totals": [have[d]["total"] for d in days],
+        "accounts": [{"wallet": w,
+                      "awards": [have[d]["accounts"].get(w, [0, 0])[0] for d in days],
+                      "blocks_parts": [have[d]["accounts"].get(w, [0, 0])[1] for d in days]}
+                     for w in listed],
+    })
+    if out is None:
+        return fail("file too big for a single day")
+    # Final only when yesterday is in and every day read is final (a day left out, or not yet
+    # settled, is tried again within the hour).
+    final = (day - 1) in have and len(days) == len(settled) and all(have[d]["final"] for d in days)
+    state["awarddays"] = {"day": day, "decimals": decimals, "start_day": start_day, "unix": now,
+                          "final": final, "days": keep}
     return out, None
 
 

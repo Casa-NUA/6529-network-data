@@ -754,12 +754,10 @@ class AwardDays(unittest.TestCase):
         self.assertEqual(out["totals"], [100, 200, 300])
         acc = {a["wallet"]: a for a in out["accounts"]}
         self.assertEqual(set(acc), {W1, W2})                         # W3 not validating: totals only
+        self.assertEqual(set(acc[W1]), {"wallet", "awards", "blocks_parts"})   # no per-account counts
         self.assertEqual(acc[W1]["awards"], [100, 1, 0])             # summed, then rounded half up
         self.assertEqual(acc[W1]["blocks_parts"], [50, 0, 0])
         self.assertEqual(acc[W2]["awards"], [0, 0, 1235])            # 12.34567 -> 12.35
-        # counts only for a day recorded in full; absent account then counts 0
-        self.assertEqual(acc[W2]["blocks"], [None, None, 2])
-        self.assertEqual(acc[W1]["votes"], [None, None, 0])
         self.assertFalse(st["awarddays"]["final"])                   # 20771 not final yet
         self.assertEqual(set(st["awarddays"]["days"]), {"20769", "20770"})
         json.dumps(out)
@@ -773,16 +771,41 @@ class AwardDays(unittest.TestCase):
         self.assertIsNotNone(out)
         self.assertFalse(any("day/20769" in p or "day/20770" in p for p in node.asked))  # final days kept
         self.assertTrue(any("day/20771" in p for p in node.asked))
-        (out, _), _, _ = self.build(st=st, have_file=False)          # file gone: rebuilt
+        (out, _), _, _ = self.build(st=st, have_file=False, now=NOW + 3600)   # file gone: rebuilt
         self.assertIsNotNone(out)
 
-    def test_fail_closed(self):
+    def test_final_needs_yesterday(self):
         r = ad_routes()
-        r["awards/network/day/20770?limit=1000"] = {"day": 99, "keys": []}
+        r["awards/network/days?limit=64"]["days"][1]["final"] = True
+        (out, _), st, _ = self.build(r)
+        self.assertTrue(st["awarddays"]["final"])
+        r["awards/network/days?limit=64"]["days"][1]["state"] = "open"     # yesterday not settled yet
+        (out, _), st, _ = self.build(r)
+        self.assertEqual(out["days"], [20769, 20770])
+        self.assertFalse(st["awarddays"]["final"])
+
+    def test_odd_account_leaves_the_day_out(self):
+        r = ad_routes()
+        k = ad_key(W2, 5, 0, blocks=1)
+        k["paid"]["award"] = {"total": "5", "blocks_part": "x", "votes_part": "5"}        # unreadable award
+        r["awards/network/day/20770?limit=1000"]["keys"].append(k)
+        (out, why), st, _ = self.build(r)
+        self.assertIsNone(why)
+        self.assertEqual(out["days"], [20769, 20771])
+        self.assertFalse(st["awarddays"]["final"])
+
+    def test_fail_closed_keeps_progress_and_waits(self):
+        r = ad_routes()
+        r["awards/network/day/20771?limit=1000"] = {"day": 99, "keys": []}
         (out, why), st, _ = self.build(r)
         self.assertIsNone(out)
-        self.assertIn("20770", why)
-        self.assertNotIn("awarddays", st)
+        self.assertIn("20771", why)
+        self.assertEqual(set(st["awarddays"]["days"]), {"20769", "20770"})   # progress kept
+        (out, why), st, node = self.build(r, st=st)                          # no file, same hour
+        self.assertEqual((out, why, node.asked), (None, None, []))
+        (out, _), st, node = self.build(st=st, now=NOW + 3600)               # an hour later, node fixed
+        self.assertIsNotNone(out)
+        self.assertFalse(any("day/20769" in p or "day/20770" in p for p in node.asked))
         r = ad_routes()
         r["awards/network/days?limit=64&to=20769"]["next_to"] = 20769     # paging loop
         (out, why), _, _ = self.build(r)
@@ -790,6 +813,26 @@ class AwardDays(unittest.TestCase):
         c = dict(CHAIN, currency={"symbol": "$fake6529", "decimals": 1})
         collect.get = FakeNode(ad_routes())
         self.assertEqual(collect.build_awarddays("x", c, [W1], NOW, {}, False)[0], None)
+
+    def test_size_budget_drops_oldest_days(self):
+        old = collect.AWARDDAYS_BYTES
+        try:
+            (full, _), _, _ = self.build()
+            size = len(json.dumps(full, separators=(",", ":"), sort_keys=True))
+            collect.AWARDDAYS_BYTES = size - 1
+            (out, _), _, _ = self.build()
+            self.assertEqual(out["days"][-1], 20771)
+            self.assertLess(len(out["days"]), 3)
+            self.assertEqual(out["first_day"], out["days"][0])
+            self.assertLessEqual(len(json.dumps(out, separators=(",", ":"), sort_keys=True)), size - 1)
+        finally:
+            collect.AWARDDAYS_BYTES = old
+
+    def test_new_chain_drops_kept_days(self):
+        (_, _), st, _ = self.build()
+        st["awarddays"]["start_day"] = 1
+        (out, _), st, node = self.build(st=st, now=NOW + 3600, have_file=True)
+        self.assertTrue(any("day/20769" in p for p in node.asked))
 
     def test_cents(self):
         self.assertEqual(collect._cents("5" + "0" * 15, 18), 1)
