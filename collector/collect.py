@@ -2301,7 +2301,7 @@ def update_releases(out, state, now, fetch=fetch_public, deadline=None):
     write_json(path, rec)
     st["sequence"] = feed["sequence"]
     try:
-        note_rules(state, feed)
+        note_rules(state, feed, now)
     except Exception as e:             # never let the rules table stop the release feed
         print("rules not noted: %s" % type(e).__name__, file=sys.stderr)
     return None
@@ -2317,6 +2317,16 @@ def update_releases(out, state, now, fetch=fetch_public, deadline=None):
 #   "rules": [{"rule_version": int, "start_unix": int, "min": "0.31.6", "with": "0.31.6"}]
 # sorted by rule_version; `with` = the newest release in the feed that first proved it.
 # Readers must treat the field as optional (and an unknown rule as "minimum not known").
+# Review fix F1 (7 Dec 2026):
+#  - a rule is recorded only when `deadline_reason` carries the hard-stop wording ("older
+#    versions stop following the 6529 chain"); a soft deadline ("... stop earning", "installs
+#    it right away") proves nothing;
+#  - every verified feed is checked against each stored rule (seed included): if it lists that
+#    rule_version on another day, or proves another minimum for it, the rule becomes
+#    "conflicting" (state["rule_conflicts"][rv] = {reason, since}) and is left out of
+#    network.json `rules` until a LATER feed (higher sequence than the one that caused the
+#    conflict) proves it again; that proof then replaces the record (state["rules"][rv] with "reproved": 1, which may replace a seeded rule) and ends
+#    the conflict.
 # RULES_SEED: v10-v13, before this code existed, checked against the git history of
 # docs/data/releases.json (each from a verified feed with deadline 00:00Z of that day and
 # "older versions stop following the 6529 chain"; v10's feed predates `rule_starts`, whose
@@ -2332,6 +2342,7 @@ RULE = {"rule_version": INT, "start_unix": INT, "min": RULE_VERSION_STR, "with":
 RULES_MAX = 500
 _DAY_RX = re.compile(r"^(\d{4})-(\d{2})-(\d{2})\Z")
 _DEADLINE_RX = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?Z\Z")
+_HARD_STOP_RX = re.compile(r"older versions stop following the 6529 chain", re.I)
 
 
 def _utc(rx, s):
@@ -2365,6 +2376,9 @@ def rules_from_feed(feed):
     starts = feed.get("rule_starts")
     if minimum is _BAD or deadline is None or deadline % 86400 or not isinstance(starts, list):
         return {}
+    reason = feed.get("deadline_reason")
+    if not isinstance(reason, str) or not _HARD_STOP_RX.search(reason):
+        return {}
     versions = [r.get("version") for r in (feed.get("releases") or []) if isinstance(r, dict)]
     versions = [v for v in versions if RULE_VERSION_STR(v) is not _BAD]
     newest = max(versions, key=_vkey) if versions else None
@@ -2382,23 +2396,21 @@ def rules_from_feed(feed):
     return out
 
 
-def note_rules(state, feed):
-    """Add to state["rules"] each rule `feed` proves that is not known yet (seed or state);
-    an entry is never overwritten. Returns the rule versions added."""
-    known = state.get("rules")
-    known = known if isinstance(known, dict) else {}
-    state["rules"] = known
-    added = []
-    for rv, e in sorted(rules_from_feed(feed).items()):
-        if rv in RULES_SEED or str(rv) in known or len(known) >= RULES_MAX:
-            continue
-        known[str(rv)] = e
-        added.append(rv)
-    return added
+def _feed_days(feed):
+    """{rule_version: start_unix} of every well-formed `rule_starts` entry in `feed`."""
+    out = {}
+    starts = feed.get("rule_starts") if isinstance(feed, dict) else None
+    for s in (starts[:RULES_MAX] if isinstance(starts, list) else ()):
+        if isinstance(s, dict):
+            rv, day = INT(s.get("rule_version")), _utc(_DAY_RX, s.get("day"))
+            if rv is not _BAD and day is not None:
+                out[rv] = day
+    return out
 
 
-def rules_table(state):
-    """network.json `rules`: the seed plus every valid rule in the state, by rule_version."""
+def _stored_rules(state):
+    """{rule_version: entry} currently recorded: the seed, overlaid by valid state entries
+    (a state entry replaces a seeded rule only when it was re-proven after a conflict)."""
     table = dict(RULES_SEED)
     known = state.get("rules") if isinstance(state, dict) else None
     for k, e in (known.items() if isinstance(known, dict) else ()):
@@ -2406,10 +2418,69 @@ def rules_table(state):
             rv = int(k)
         except (TypeError, ValueError):
             continue
-        if str(rv) == k and rv >= 0 and rv not in table and isinstance(e, dict):
-            table[rv] = e
+        if str(rv) != k or rv < 0 or not isinstance(e, dict):
+            continue
+        if rv not in table or e.get("reproved"):
+            table[rv] = {x: y for x, y in e.items() if x != "reproved"}
+    return table
+
+
+def note_rules(state, feed, now=None):
+    """Check `feed` (verified) against the stored rules and add each rule it proves that is not
+    known yet (see "Rule minimums" and F1 above). A known, consistent rule is never
+    overwritten. Returns the rule versions added or re-proven."""
+    known = state.get("rules")
+    known = known if isinstance(known, dict) else {}
+    state["rules"] = known
+    conf = state.get("rule_conflicts")
+    conf = conf if isinstance(conf, dict) else {}
+    state["rule_conflicts"] = conf
+    proven = rules_from_feed(feed)
+    days = _feed_days(feed)
+    seq = INT(feed.get("sequence")) if isinstance(feed, dict) else _BAD
+    seq = None if seq is _BAD else seq
+    stored = _stored_rules(state)
+    added = []
+    for rv, e in sorted(stored.items()):
+        if str(rv) in conf:
+            continue
+        reason = None
+        if rv in days and days[rv] != e.get("start_unix"):
+            reason = "feed lists rule %d on another day" % rv
+        elif rv in proven and proven[rv]["min"] != e.get("min"):
+            reason = "feed proves another minimum for rule %d (%s, recorded %s)" % (
+                rv, proven[rv]["min"], e.get("min"))
+        if reason:
+            conf[str(rv)] = {"reason": reason, "since": now, "sequence": seq}
+            print("rule %d now conflicting: %s" % (rv, reason), file=sys.stderr)
+    for rv, e in sorted(proven.items()):
+        if str(rv) in conf:
+            # a conflicting rule proven again by a LATER feed takes the new proof; the feed
+            # that caused the conflict (or an older one) never clears it
+            was = conf[str(rv)].get("sequence") if isinstance(conf[str(rv)], dict) else None
+            if seq is None or (isinstance(was, int) and seq <= was):
+                continue
+            known[str(rv)] = dict(e, reproved=1)
+            del conf[str(rv)]
+            added.append(rv)
+            continue
+        if rv in stored or len(known) >= RULES_MAX:
+            continue
+        known[str(rv)] = e
+        added.append(rv)
+    return added
+
+
+def rules_table(state):
+    """network.json `rules`: the seed plus every valid rule in the state, by rule_version,
+    leaving out every rule that is conflicting."""
+    table = _stored_rules(state)
+    conf = state.get("rule_conflicts") if isinstance(state, dict) else None
+    conf = conf if isinstance(conf, dict) else {}
     out = []
     for rv in sorted(table):
+        if str(rv) in conf:
+            continue
         r = clean(dict(table[rv], rule_version=rv), RULE, "network.rules[]")
         if r is not _BAD and all(k in r for k in ("rule_version", "start_unix", "min")):
             out.append(r)
