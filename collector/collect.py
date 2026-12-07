@@ -2710,8 +2710,12 @@ def update_app(state, now, previous=None, fetch=fetch_public, deadline=None):
 #
 # About 7 + 5 per wallet requests per account (~17 on average, ~6,000 for the whole list,
 # ~90 ms each on a Mac): too many for every run. So accounts are refreshed in rotation, oldest
-# first, each at most every ID_EVERY_S, within ID_BUDGET_S per run; a refresh is all or
-# nothing per account (any failed request keeps the account's previous record). An account
+# first, each at most every ID_EVERY_S, within ID_BUDGET_S per run (checked before every
+# request: an account cut off by the budget is not read this run); a refresh is all or
+# nothing per account (any failed request keeps the account's previous record). A bad read
+# is never published as news: a 404 or an error on the identity or account routes, or an
+# account answer for another wallet, fails the account; identity null is published only on
+# the node's explicit "no identity has the wallet <w>" answer. An account
 # whose newest record is older than ID_MAX_AGE_S, or that left validators.json, is dropped.
 # Each account carries its own as_of_unix (when it was read) and height (the chain head of
 # that read), so a reader diffs one account's two reads, never two accounts.
@@ -2753,7 +2757,8 @@ GRANT = {"id": GRANT_ID, "side": RE(r"^(gave|got)$"), "grantor": PRINCIPAL,
          "grantee_kind": RE(r"^(identity|wallet)$"), "grantee": ADDR, "tdh": NUMSTR,
          "end_day": INT, "status": WORD, "families": LIST(WORD, 8)}
 PTDH_SIDE = {"count": INT, "tdh": NUMSTR, "ends_day": INT}
-PTDH = {"gave": PTDH_SIDE, "got": PTDH_SIDE, "grants": LIST(GRANT, 2 * ID_LIST_MOST)}
+PTDH = {"gave": PTDH_SIDE, "got": PTDH_SIDE, "grants": LIST(GRANT, 2 * ID_LIST_MOST),
+        "grants_more": BOOL}          # true when any grant list was cut (readers then don't compare)
 IDENTITY = {
     "id": PRINCIPAL, "handle": HANDLE, "kind": WORD, "status": WORD,
     "level": INT, "level_raw": NUMSTR, "tdh": NUMSTR, "tdh_day": INT,
@@ -2778,6 +2783,30 @@ MOVES_WALLET = {"as_of_unix": INT, "more": BOOL, "moves": LIST(MOVE, ID_MOVES)}
 
 class IdRouteMissing(Exception):
     pass
+
+
+class IdBudgetSpent(Exception):
+    """The run's ID_BUDGET_S ran out in the middle of an account: that account is not read."""
+
+
+class IdReadFailed(Exception):
+    """An answer that cannot be told from a failure (see read_account)."""
+
+
+def _no_identity(err, wallet):
+    """The `read` of the node's explicit "no identity has the wallet" 404 for `wallet`, or None
+    when the 404 says anything else (a missing route, a proxy, a node that changed)."""
+    try:
+        body = json.loads(err.read().decode("utf-8"))
+    except Exception:
+        return None
+    e = body.get("error") if isinstance(body, dict) else None
+    read = body.get("read") if isinstance(body, dict) else None
+    if isinstance(e, dict) and e.get("code") == "not_found" and isinstance(read, dict) \
+            and INT(read.get("height")) is not _BAD \
+            and e.get("message") == "no identity has the wallet %s" % wallet:
+        return read
+    return None
 
 
 def _ms(v):
@@ -2861,29 +2890,44 @@ def _move(t):
     return rec
 
 
-def read_account(api, wallet, now, get_=None):
+def read_account(api, wallet, now, get_=None, spent=None):
     """(the identities.json record of one validating account, {wallet: moves.json entry},
-    number of requests). Raises on any failed request but a 404 (nothing there)."""
+    number of requests). Raises on any failed request but a 404 (nothing there) on the
+    optional routes; a 404 on the identity route other than the node's explicit "no identity"
+    answer, a 404 on chain/account or an account answer for another wallet raise IdReadFailed.
+    `spent()` (optional) is asked before every request: true raises IdBudgetSpent."""
     get_ = get_ or get
     calls = [0]
 
-    def rd(path):
+    def rd(path, required=False):
+        if spent is not None and spent():
+            raise IdBudgetSpent()
         calls[0] += 1
         try:
             return get_(api, path, timeout=ID_TIMEOUT_S)
         except urllib.error.HTTPError as e:
-            if e.code == 404:
+            if e.code == 404 and not required:
                 return None
             raise
 
     wallet = wallet.lower()
-    r = rd("chain/id/identities/by-wallet/%s?at=head" % wallet)
-    ident = _data(r) if isinstance(_data(r), dict) else None
-    read = r.get("read") if isinstance(r, dict) and isinstance(r.get("read"), dict) else {}
+    try:
+        r = rd("chain/id/identities/by-wallet/%s?at=head" % wallet, required=True)
+    except urllib.error.HTTPError as e:
+        nobody = _no_identity(e, wallet) if e.code == 404 else None
+        if nobody is None:
+            raise IdReadFailed("identity: %s" % e.code)
+        r = {"data": None, "read": nobody}
+    if not isinstance(r, dict) or "data" not in r or not (r["data"] is None or isinstance(r["data"], dict)):
+        raise IdReadFailed("identity: unexpected answer")
+    ident = r["data"]
+    if ident is not None and PRINCIPAL(ident.get("principalId")) is _BAD:
+        raise IdReadFailed("identity: no principal id")
+    read = r.get("read") if isinstance(r.get("read"), dict) else {}
     idrec, pid = None, None
     holders = [wallet]
-    grants, delegs, more = [], [], False
-    if ident and PRINCIPAL(ident.get("principalId")) is not _BAD:
+    grants, delegs, more, gmore = [], [], False, False
+    if ident is not None:
         pid = ident["principalId"].lower()
         lv = ident.get("level") if isinstance(ident.get("level"), dict) else {}
         rep = ident.get("rep") if isinstance(ident.get("rep"), dict) else {}
@@ -2930,9 +2974,12 @@ def read_account(api, wallet, now, get_=None):
         gave_n = _num(((summ or {}).get("gave") or {}).get("grants")) if isinstance(summ, dict) else None
         if gave_n != 0:
             r2 = rd("chain/id/ptdh/grants/by-grantor/%s%s" % (pid, _PTDH_PAGE))
-            grants += _grants(_data(r2), "gave")[:ID_LIST_MOST]
+            gave = _grants(_data(r2), "gave")
+            gmore = gmore or len(gave) > ID_LIST_MOST or bool(isinstance(r2, dict) and r2.get("next"))
+            grants += gave[:ID_LIST_MOST]
         r2 = rd("chain/id/ptdh/grants/by-grantee/%s%s" % (pid, _PTDH_PAGE))
         grants += _grants(_data(r2), "got")
+        gmore = gmore or bool(isinstance(r2, dict) and r2.get("next"))
         r2 = rd("chain/id/delegations/by-holder/%s?at=head" % pid)
         delegs += _delegations(_data(r2))
         more = more or bool(isinstance(r2, dict) and r2.get("next"))
@@ -2943,11 +2990,16 @@ def read_account(api, wallet, now, get_=None):
         if idrec is not None:
             r2 = rd("chain/id/ptdh/grants/by-grantee/%s%s" % (w, _PTDH_PAGE))
             grants += _grants(_data(r2), "got")
+            gmore = gmore or bool(isinstance(r2, dict) and r2.get("next"))
             r2 = rd("chain/id/delegations/by-holder/%s?at=head" % w)
             delegs += _delegations(_data(r2))
             more = more or bool(isinstance(r2, dict) and r2.get("next"))
-        a = rd("chain/account/%s" % w)
-        a = a if isinstance(a, dict) and _lc(a.get("account")) == w else {}
+        try:
+            a = rd("chain/account/%s" % w, required=True)
+        except urllib.error.HTTPError as e:
+            raise IdReadFailed("account: %s" % e.code)
+        if not isinstance(a, dict) or _lc(a.get("account")) != w:
+            raise IdReadFailed("account: answer for another wallet")
         tot = a.get("totals") if isinstance(a.get("totals"), dict) else {}
         codes = sorted({k.get("key_code") for k in (a.get("keys") or [])
                         if isinstance(k, dict) and CODE(k.get("key_code")) is not _BAD})
@@ -2971,7 +3023,8 @@ def read_account(api, wallet, now, get_=None):
                 seen.add(k)
                 uniq.append(g)
         idrec["ptdh"] = {"gave": _ptdh_side(uniq, "gave"), "got": _ptdh_side(uniq, "got"),
-                         "grants": uniq[:2 * ID_LIST_MOST]}
+                         "grants": uniq[:2 * ID_LIST_MOST],
+                         "grants_more": gmore or len(uniq) > 2 * ID_LIST_MOST}
         seen, dl = set(), []
         for d in delegs:
             k = (d.get("holder"), d.get("delegate"), d.get("collection"), d.get("use_case"), d.get("token"))
@@ -3021,11 +3074,17 @@ def build_identities(api, state, wallets, now, get_=None, clock=time.monotonic):
     todo = sorted((w for w in current if w not in cache or now - cache[w]["t"] >= ID_EVERY_S),
                   key=lambda w: (cache[w]["t"] if w in cache else -1, w))
     started, fails, read, calls = clock(), 0, 0, 0
+
+    def spent():
+        return clock() - started > ID_BUDGET_S
+
     for w in todo:
-        if fails >= 3 or clock() - started > ID_BUDGET_S:
+        if fails >= 3 or spent():
             break
         try:
-            rec, mv, n = read_account(api, w, now, get_)
+            rec, mv, n = read_account(api, w, now, get_, spent=spent)
+        except IdBudgetSpent:          # cut off mid-account: not read, kept from the cache
+            break
         except Exception:              # kept from the cache this run
             fails += 1
             continue
@@ -3061,6 +3120,17 @@ def build_identities(api, state, wallets, now, get_=None, clock=time.monotonic):
     moves = {"generated_unix": now, "as_of_unix": min(m["as_of_unix"] for m in mwallets.values())
              if mwallets else oldest, "limit": ID_MOVES, "wallets": mwallets}
     return ids, moves, note
+
+
+def drop_identity_files(out):
+    """Stop publishing identities.json and moves.json (the node lost its identity routes, or no
+    account is known any more): the files go, so sign.py drops their envelopes too, instead of
+    re-signing records that only get older. A failed run (an exception) keeps them as they are;
+    readers ignore them once generated_unix is 3 hours old."""
+    for name in ("identities.json", "moves.json"):
+        p = os.path.join(out, name)
+        if os.path.isfile(p) and not os.path.islink(p):
+            os.unlink(p)
 
 
 def main():
@@ -3302,6 +3372,8 @@ def main():
             if idf and moves:
                 write_json(os.path.join(out, "identities.json"), idf)
                 write_json(os.path.join(out, "moves.json"), moves)
+            else:
+                drop_identity_files(out)
     except Exception as e:             # never let these two files stop the others
         print("identities.json/moves.json not written: %s" % type(e).__name__, file=sys.stderr)
     if vals:

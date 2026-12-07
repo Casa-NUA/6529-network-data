@@ -210,8 +210,11 @@ and, once per run, `chain/id/decisions/due`.
 
 That is about 7 requests per account plus 5 per wallet (some 6,000 for the whole list), so
 accounts are read in rotation: oldest first, each at most once an hour (`every_s`), within
-25 seconds per run. One account is read all at once or not at all (a failed request keeps its
-previous record). An account not read for 6 hours, or no longer validating, is dropped. Each
+25 seconds per run, checked before every request (an account the budget cuts off is not read
+that run). One account is read all at once or not at all (a failed request keeps its previous
+record). A bad read is never published: a 404 or an error on `identities/by-wallet` or
+`chain/account`, or an account answer for another wallet, fails the account; `identity` is
+`null` only on the node's explicit "no identity has the wallet" answer. An account not read for 6 hours, or no longer validating, is dropped. Each
 account carries `as_of_unix` (when it was read) and `height` (the chain head of that read):
 compare an account with its own previous read, never across accounts. The collecting node's
 own account is treated like every other; the node's `own` flags and key ids are not published
@@ -244,7 +247,9 @@ start).
   - `ptdh` (proxy TDH): `gave` and `got`, each `count`, `tdh` (sum) and `ends_day` (the nearest
     end) over the live grants (status `pending` or `active`); `grants`, every grant read:
     `id`, `side` (`gave` or `got`), `grantor`, `grantee_kind` (`identity` or `wallet`),
-    `grantee`, `tdh`, `end_day`, `status`, `families` (what it may be used for);
+    `grantee`, `tdh`, `end_day`, `status`, `families` (what it may be used for); `grants_more`:
+    `true` when any grant list was cut (more than 50, or the node had another page): don't
+    compare grants then;
 - `wallets`: every wallet of the identity (the validating wallet first; only it when there is
   no identity): `wallet`, `roles` (any of `validator`, `primary`, `delegation_manager`),
   `proven` (the wallet proved its key to the identity; `null` when unknown), `balance`
@@ -258,6 +263,10 @@ newest first: `id` (transaction ID), `dir` (`in` or `out`), `other` (the counter
 `fee`, `state` (`final`, `in_block`, ...), `safe`, `unix` (block time), `final_unix` (`null` until
 final), `error` (`null` when it went through), and `held` when the amount is held for the
 receiver to claim: `state` (`waiting`, `claimed`, ...), `until_unix`, `at_unix`.
+
+When the node no longer has the identity routes, or no account is known any more, the
+collector stops publishing both files (they leave the signed set) rather than re-signing old
+records. Readers ignore either file once its `generated_unix` is 3 hours old.
 
 Both files are signed like the others. They are not sent to the data Worker yet (it accepts
 only the names it knows): readers take them from GitHub until the Worker is updated.

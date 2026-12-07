@@ -2322,7 +2322,7 @@ def id_answers(validator=W1):
                           "inWaitingChange": True, "kind": "shared", "member": True}],
             "boundTo": PID, "proven": True, "wallet": WP}},
     }
-    for w, avail in ((validator, "55815611540534372104"), (WP, "7"), (WM, None)):
+    for w, avail in ((validator, "55815611540534372104"), (WP, "7"), (WM, "0")):   # the node answers any address
         if avail is not None:
             a["chain/account/%s" % w] = {
                 "account": w, "kind": "address", "own": w == validator, "currency": "$fake6529",
@@ -2347,16 +2347,25 @@ def id_answers(validator=W1):
     return a
 
 
+def no_identity_404(wallet):
+    """The node's own 404 body for a wallet no identity has (validator 0.31.6, 7 Dec 2026)."""
+    return {"error": {"code": "not_found", "message": "no identity has the wallet %s" % wallet}, "read": READ}
+
+
 class IdNode(object):
-    """get() of a node answering `answers`; a path not there is a 404, `broken` raise."""
-    def __init__(self, answers, broken=()):
-        self.answers, self.broken, self.calls = answers, set(broken), []
+    """get() of a node answering `answers`; a path not there is a bare 404 (`nf` gives a 404
+    with that body), `broken` raise."""
+    def __init__(self, answers, broken=(), nf=None):
+        self.answers, self.broken, self.calls, self.nf = answers, set(broken), [], dict(nf or {})
 
     def __call__(self, api, path, timeout=20):
+        import io
         import urllib.error
         self.calls.append(path)
         if path in self.broken:
             raise urllib.error.URLError("down")
+        if path in self.nf:
+            raise urllib.error.HTTPError(path, 404, "nf", {}, io.BytesIO(json.dumps(self.nf[path]).encode()))
         if path not in self.answers:
             raise urllib.error.HTTPError(path, 404, "nf", {}, None)
         return json.loads(json.dumps(self.answers[path]))
@@ -2442,14 +2451,85 @@ class Identities(unittest.TestCase):
 
     def test_wallet_without_identity(self):
         a = id_answers()
-        del a["chain/id/identities/by-wallet/%s?at=head" % W1]
-        node = IdNode(a)
+        path = "chain/id/identities/by-wallet/%s?at=head" % W1
+        del a[path]
+        node = IdNode(a, nf={path: no_identity_404(W1)})
         rec, moves, n = collect.read_account("x", W1, NOW, node)
         self.assertIsNone(rec["identity"])
+        self.assertEqual(rec["height"], 65132)
         self.assertEqual([x["wallet"] for x in rec["wallets"]], [W1])
         self.assertEqual(rec["wallets"][0]["roles"], ["validator"])
         self.assertEqual(sorted(moves), [W1])
         self.assertEqual(n, 4)
+
+    def test_a_404_that_is_not_the_explicit_answer_fails_the_account(self):
+        path = "chain/id/identities/by-wallet/%s?at=head" % W1
+        for body in (None, {"error": {"code": "not_found", "message": "no route"}},
+                     no_identity_404(W2), {"error": {"code": "not_found",
+                                                     "message": "no identity has the wallet %s" % W1}}):
+            a = id_answers()
+            del a[path]
+            node = IdNode(a, nf={path: body} if body else None)
+            with self.assertRaises(collect.IdReadFailed):
+                collect.read_account("x", W1, NOW, node)
+
+    def test_account_route_404_or_other_wallet_fails_the_account(self):
+        a = id_answers()
+        del a["chain/account/%s" % WP]
+        with self.assertRaises(collect.IdReadFailed):
+            collect.read_account("x", W1, NOW, IdNode(a))
+        a = id_answers()
+        a["chain/account/%s" % WP]["account"] = OTHER
+        with self.assertRaises(collect.IdReadFailed):
+            collect.read_account("x", W1, NOW, IdNode(a))
+
+    def test_a_bad_read_keeps_the_cached_record(self):
+        st = {}
+        ids, _, _ = self.build(st, [W1], NOW, IdNode(id_answers()))
+        a = id_answers()
+        del a["chain/id/identities/by-wallet/%s?at=head" % W1]       # a bare 404 an hour on
+        ids, _, _ = self.build(st, [W1], NOW + 3600, IdNode(a))
+        self.assertEqual(ids["accounts"][0]["as_of_unix"], NOW)
+        self.assertIsNotNone(ids["accounts"][0]["identity"])
+
+    def test_grants_more_when_a_list_is_cut(self):
+        rec, _, _ = collect.read_account("x", W1, NOW, IdNode(id_answers()))
+        self.assertIs(rec["identity"]["ptdh"]["grants_more"], False)
+        a = id_answers()
+        a["chain/id/ptdh/grants/by-grantee/%s?limit=500&at=head" % WP]["next"] = "abc"
+        rec, _, _ = collect.read_account("x", W1, NOW, IdNode(a))
+        self.assertIs(rec["identity"]["ptdh"]["grants_more"], True)
+        a = id_answers()
+        rows = a["chain/id/ptdh/grants/by-grantor/%s?limit=500&at=head" % PID]["data"]
+        a["chain/id/ptdh/grants/by-grantor/%s?limit=500&at=head" % PID]["data"] = [
+            dict(rows[0], grantId="0x%064x" % i) for i in range(collect.ID_LIST_MOST + 1)]
+        rec, _, _ = collect.read_account("x", W1, NOW, IdNode(a))
+        self.assertIs(rec["identity"]["ptdh"]["grants_more"], True)
+        self.assertEqual(len([g for g in rec["identity"]["ptdh"]["grants"] if g["side"] == "gave"]),
+                         collect.ID_LIST_MOST)
+
+    def test_budget_is_checked_before_every_request(self):
+        a = id_answers(W1)
+        a.update({k: v for k, v in id_answers(W2).items() if k not in a})
+        st = {}
+        # 22 requests per account; the clock moves 1 s per look: the second account is cut
+        # off in the middle, is not read, and nothing more is asked after the budget is spent
+        node = IdNode(a)
+        ids, _, note = self.build(st, [W1, W2], NOW, node, step=1.0)
+        self.assertEqual([x["wallet"] for x in ids["accounts"]], [W1])
+        self.assertNotIn(W2, st["idw"])
+        self.assertLess(len(node.calls), 1 + 22 + 22)
+        self.assertIn("1 waiting", note)
+
+    def test_files_dropped_when_nothing_to_publish(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        for n in ("identities.json", "moves.json", "network.json"):
+            with open(os.path.join(d, n), "w") as f:
+                f.write("{}")
+        collect.drop_identity_files(d)
+        self.assertEqual(sorted(os.listdir(d)), ["network.json"])
+        collect.drop_identity_files(d)                            # nothing there: no error
 
     def test_a_failed_request_fails_the_account(self):
         a = id_answers()
@@ -2464,9 +2544,10 @@ class Identities(unittest.TestCase):
         a.update({k: v for k, v in id_answers(W2).items() if k not in a})
         a.update({k: v for k, v in id_answers(W3).items() if k not in a})
         st = {}
-        # the clock moves 0.6 budget per look: one account read, then the budget is spent
+        # the clock is looked at before each account and each of its 22 requests: 0.6 budget
+        # per account, so one account is read and the second is cut off by the budget
         node = IdNode(a)
-        ids, moves, note = self.build(st, [W1, W2, W3], NOW, node, step=collect.ID_BUDGET_S * 0.6)
+        ids, moves, note = self.build(st, [W1, W2, W3], NOW, node, step=collect.ID_BUDGET_S * 0.6 / 23)
         self.assertEqual([x["wallet"] for x in ids["accounts"]], [W1])
         self.assertIn("1 read", note)
         self.assertIn("2 waiting", note)
