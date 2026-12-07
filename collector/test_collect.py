@@ -2,7 +2,7 @@
 """Offline tests for the schema cleaning of the files added on 15 Nov 2026
 (handles, days/, history.json, awards.json), for sign.py's accepted names, and (18 Nov 2026)
 for 6529's signed release feed (keccak-256, secp256k1 recovery, releases.json) and the
-"6529 agrees" cross-check.
+"6529 agrees" cross-check, and (7 Dec 2026) identities.json and moves.json.
 
 No network and no node: the node's answers are fixtures below.
 
@@ -2129,6 +2129,302 @@ class ChainRoster(unittest.TestCase):
             self.assertEqual(collect.chain_roster("http://127.0.0.1:1/api/v1")["day"], 20785)
         finally:
             collect.get = real
+
+
+# ---- identities.json and moves.json (7 Dec 2026) ----------------------------------------
+# The node's answers below have the shapes the identity and account routes gave on a
+# validator 0.31.6 on 7 Dec 2026 (addresses replaced). The proxy TDH grant rows follow the
+# validator's own page (ptdh.js): no grant existed on the network then.
+PID = "0x" + "9a" * 32
+PID2 = "0x" + "7b" * 32
+WP = "0x" + "d4" * 20            # the identity's primary
+WM = "0x" + "e5" * 20            # its delegation manager
+OTHER = "0x" + "f6" * 20
+READ = {"at": "head", "finalizedHeight": 65116, "headHeight": 65132, "height": 65132,
+        "network": "0x" + "11" * 32, "root": "0x" + "22" * 32, "slot": 69296, "time": 1796650080000}
+
+
+def id_answers(validator=W1):
+    """{path: answer} of a node for an identity with wallets validator, WP and WM."""
+    ws = [validator, WP, WM]
+    a = {
+        "chain/id/decisions/due?at=head": {"data": {"at": 1796650170000, "count": 0, "decisions": []}, "read": READ},
+        "chain/id/identities/by-wallet/%s?at=head" % validator: {"data": {
+            "anchor": WP, "createdHeight": 43518, "founder": WP, "handle": "someone",
+            "handleClaim": {"eligible": True, "minTdh": "1000"}, "hasPolicy": True, "kind": "person",
+            "legacyId": "0f831714-87b4-11ee-9d82-029a0e4b6159",
+            "level": {"level": 34, "raw": "95510399", "rep": "4952317", "tdh": "90558082", "tdhDay": 20794},
+            "merge": None, "mergedInto": None, "nic": {"raters": 141, "total": "-2818"},
+            "policy": {"members": [WP], "seq": 3, "signs": {"wallet": WP}},
+            "primary": WP, "primarySource": "anchor", "principalId": PID,
+            "profile": {"docCid": "0x01", "updatedHeight": 1, "version": 1},
+            "rep": {"raters": 497, "total": "4952317"}, "seatDefault": {"account": WP},
+            "status": "active", "validatorSeat": {"account": validator}, "wallets": ws}, "read": READ},
+        "chain/id/ratings/totals/%s?at=head" % PID: {"data": [
+            {"category": {"id": "0x01", "name": "Stats Guru"}, "matter": "rep", "raters": 52, "total": "2646506"},
+            {"category": {"id": "0x02", "name": "Meme Maxi"}, "matter": "rep", "raters": 53, "total": "362014"},
+            {"category": {"id": "0x03", "name": None}, "matter": "nic", "raters": 141, "total": "9999999999"},
+            {"category": {"id": "0x04", "name": "Bad‮Name"}, "matter": "rep", "raters": 1, "total": "99999999"},
+            {"category": {"id": "0x05", "name": "Troll"}, "matter": "rep", "raters": 1, "total": "-500"},
+            {"category": {"id": "0x06", "name": "A"}, "matter": "rep", "raters": 1, "total": "10"},
+            {"category": {"id": "0x07", "name": "B"}, "matter": "rep", "raters": 1, "total": "20"},
+            {"category": {"id": "0x08", "name": "C"}, "matter": "rep", "raters": 1, "total": "30"}]},
+        "chain/id/policy/%s?at=head" % PID: {"data": {
+            "account": PID, "cameDue": False, "kind": "identity", "nowMs": "1796650171372",
+            "pending": {"appliesAtMs": "1796736571372", "policy": {
+                "members": [{"address": WP, "bound": True, "index": 0}, {"address": WM, "bound": True, "index": 1}],
+                "recovery": False, "rules": [{"class": "money", "fewest": 1, "most": 2}], "version": 1}},
+            "policy": {"body": {"members": [], "nodes": [], "version": 1},
+                       "members": [{"address": WP, "bound": True, "index": 0}], "recovery": False,
+                       "rules": [{"alone": [0], "class": "money", "direct": True, "fewest": 1, "most": 1,
+                                  "tree": {"member": 0, "op": "member"}},
+                                 {"alone": [0], "class": "policy", "direct": True, "fewest": 1, "most": 1}],
+                       "version": 1},
+            "seq": "3", "status": "active",
+            "wallets": [{"address": validator, "proven": True}, {"address": WP, "proven": True},
+                        {"address": WM, "proven": False}]}},
+        "chain/id/ptdh/holders/%s?at=head" % PID: {"data": {
+            "checkedDay": 0, "gave": {"grants": 1, "rep": "0", "nic": "0"},
+            "holder": {"kind": "identity", "principalId": PID, "wallet": None},
+            "holds": {"allDecisions": "0", "inKeys": 0, "receivingMask": 0, "unlimited": "0"}}},
+        "chain/id/ptdh/grants/by-grantor/%s?limit=500&at=head" % PID: {"data": [
+            {"grantId": "0x" + "31" * 32, "grantor": PID, "grantee": {"kind": "identity", "principalId": PID2},
+             "amount": "1000", "endDay": 20800, "status": "active",
+             "scope": {"families": {"rep": True, "nic": False, "decisions": True}}},
+            {"grantId": "0x" + "32" * 32, "grantor": PID, "grantee": {"kind": "wallet", "wallet": OTHER},
+             "amount": "50", "endDay": 20797, "status": "ended", "scope": {"families": {"rep": True}}}],
+            "next": None},
+        "chain/id/ptdh/grants/by-grantee/%s?limit=500&at=head" % PID: {"data": [
+            {"grantId": "0x" + "33" * 32, "grantor": PID2, "grantee": {"kind": "identity", "principalId": PID},
+             "amount": "700", "endDay": 20830, "status": "pending", "scope": {"families": {"decisions": True}}}],
+            "next": None},
+        "chain/id/ptdh/grants/by-grantee/%s?limit=500&at=head" % WP: {"data": [
+            {"grantId": "0x" + "34" * 32, "grantor": PID2, "grantee": {"kind": "wallet", "wallet": WP},
+             "amount": "300", "endDay": 20810, "status": "active", "scope": {"families": {"rep": True}}}],
+            "next": None},
+        "chain/id/delegations/by-holder/%s?at=head" % PID: {"data": [
+            {"allTokens": True, "collection": "0x" + "88" * 20, "delegate": WM, "ethBlock": 0,
+             "expired": False, "expiry": "0", "holder": PID, "logIndex": 0, "scope": "identity",
+             "setBy": WM, "setHeight": 54421, "source": "set", "tokenId": PID, "useCase": 998}], "next": None},
+        "chain/id/delegations/by-holder/%s?at=head" % WP: {"data": [
+            {"allTokens": True, "collection": "0x" + "33" * 20, "delegate": OTHER, "ethBlock": 23231457,
+             "expired": False, "expiry": "64060588800", "holder": WP, "logIndex": 1253, "scope": "wallet",
+             "setBy": WP, "setHeight": 43561, "source": "imported", "tokenId": "0x" + "00" * 32, "useCase": 3},
+            {"allTokens": False, "collection": "0x" + "33" * 20, "delegate": OTHER, "ethBlock": 1,
+             "expired": False, "expiry": "1800000000", "holder": WP, "logIndex": 1, "scope": "wallet",
+             "setBy": WP, "setHeight": 43562, "source": "set", "tokenId": "0x" + "00" * 31 + "07", "useCase": 2}],
+            "next": None},
+        "chain/id/policy/by-member/%s?at=head" % WP: {"data": {
+            "accounts": [{"account": PID, "classes": ["money", "policy"], "handle": None,
+                          "inWaitingChange": False, "kind": "identity", "member": True},
+                         {"account": "0x" + "5c" * 32, "classes": ["money"], "handle": None,
+                          "inWaitingChange": True, "kind": "shared", "member": True}],
+            "boundTo": PID, "proven": True, "wallet": WP}},
+    }
+    for w, avail in ((validator, "55815611540534372104"), (WP, "7"), (WM, None)):
+        if avail is not None:
+            a["chain/account/%s" % w] = {
+                "account": w, "kind": "address", "own": w == validator, "currency": "$fake6529",
+                "available": avail, "vesting": "452493283024643552789" if w == validator else "0",
+                "holdings": None, "validator": {"authorized": True},
+                "keys": [{"key_id": "0x" + "c9" * 32, "key_code": "e8cf63ac", "named": True, "share": 10000,
+                          "weight": "3915", "blocks": 0, "votes": 197, "own": True, "name": None}]
+                if w == validator else [],
+                "days": [], "totals": {"earned": "900", "blocks": 3, "from_day": 1, "from_date": "x"},
+                "faults": [], "as_of": 1}
+        a["chain/account/%s/transfers?limit=20" % w] = {"transfers": [
+            {"id": "0x" + "4e" * 32, "dir": "in", "counterparty": OTHER, "amount": "1652910000000000",
+             "fee": "2872000000000000", "max_fee": "13302000000000000", "state": "final", "height": 32003,
+             "time": 1795646400000, "final_time": 1795646850000, "final_eta": None, "safe": True,
+             "error": None, "result_recorded": True, "held": None, "fee_paid_by": None},
+            {"id": "0x" + "5f" * 32, "dir": "out", "counterparty": "0x" + "6a" * 32, "amount": "65290000000000000000",
+             "fee": "3806400000000000", "max_fee": "9316800000000000", "state": "in_block", "height": 65146,
+             "time": 1796650500000, "final_time": None, "final_eta": 1796651100000, "safe": False,
+             "error": None, "result_recorded": True,
+             "held": {"until": 1799242500000, "state": "waiting", "at": None}}],
+            "more": w == validator, "next": None} if w != WM else {"transfers": [], "more": False}
+    return a
+
+
+class IdNode(object):
+    """get() of a node answering `answers`; a path not there is a 404, `broken` raise."""
+    def __init__(self, answers, broken=()):
+        self.answers, self.broken, self.calls = answers, set(broken), []
+
+    def __call__(self, api, path, timeout=20):
+        import urllib.error
+        self.calls.append(path)
+        if path in self.broken:
+            raise urllib.error.URLError("down")
+        if path not in self.answers:
+            raise urllib.error.HTTPError(path, 404, "nf", {}, None)
+        return json.loads(json.dumps(self.answers[path]))
+
+
+class Identities(unittest.TestCase):
+    def setUp(self):
+        collect._dropped.clear()
+
+    def test_one_account_whole(self):
+        node = IdNode(id_answers())
+        rec, moves, n = collect.read_account("x", W1, NOW, node)
+        self.assertEqual(n, len(node.calls))
+        self.assertEqual(n, 7 + 5 * 3)           # holders said 1 grant given: by-grantor asked
+        self.assertEqual((rec["wallet"], rec["as_of_unix"], rec["height"]), (W1, NOW, 65132))
+        i = rec["identity"]
+        self.assertEqual((i["id"], i["handle"], i["level"], i["level_raw"], i["tdh"], i["tdh_day"]),
+                         (PID, "someone", 34, "95510399", "90558082", 20794))
+        self.assertEqual((i["rep"], i["nic"], i["nic_raters"]), ("4952317", "-2818", 141))
+        # top 5 REP categories, highest first; NIC rows and odd names left out
+        self.assertEqual([c["name"] for c in i["top_rep"]], ["Stats Guru", "Meme Maxi", "C", "B", "A"])
+        self.assertEqual((i["primary"], i["seat"], i["seat_default"]), (WP, W1, WP))
+        r = i["rules"]
+        self.assertEqual((r["seq"], r["members"], r["recovery"]), (3, [WP], False))
+        self.assertEqual(r["classes"], [{"class": "money", "fewest": 1, "most": 1},
+                                        {"class": "policy", "fewest": 1, "most": 1}])
+        self.assertEqual(r["pending"], {"applies_unix": 1796736571, "members": [WP, WM],
+                                        "classes": [{"class": "money", "fewest": 1, "most": 2}],
+                                        "recovery": False})
+        # proxy TDH: live grants only in the sums; the nearest end
+        p = i["ptdh"]
+        self.assertEqual(p["gave"], {"count": 1, "tdh": "1000", "ends_day": 20800})
+        self.assertEqual(p["got"], {"count": 2, "tdh": "1000", "ends_day": 20810})
+        self.assertEqual(len(p["grants"]), 4)
+        self.assertEqual([g["families"] for g in p["grants"]][0], ["decisions", "rep"])
+        self.assertEqual(p["grants"][1]["grantee"], OTHER)
+        # delegations: no end -> null; a token only when not all tokens
+        d = {x["use_case"]: x for x in i["delegations"]}
+        self.assertEqual(sorted(d), [2, 3, 998])
+        self.assertIsNone(d[3]["expires_unix"])
+        self.assertIsNone(d[998]["expires_unix"])
+        self.assertEqual(d[2]["expires_unix"], 1800000000)
+        self.assertNotIn("token", d[3])
+        self.assertEqual(d[2]["token"], "0x" + "00" * 31 + "07")
+        self.assertFalse(i["delegations_more"])
+        # wallets: the validating one first; roles; balances; key codes only
+        w = {x["wallet"]: x for x in rec["wallets"]}
+        self.assertEqual([x["wallet"] for x in rec["wallets"]], [W1, WP, WM])
+        self.assertEqual(w[W1]["roles"], ["validator"])
+        self.assertEqual(w[WP]["roles"], ["primary"])
+        self.assertEqual(w[WM]["roles"], ["delegation_manager"])
+        self.assertEqual((w[W1]["balance"], w[W1]["earned"], w[W1]["keys"]),
+                         ("55815611540534372104", "900", ["e8cf63ac"]))
+        self.assertEqual((w[WM]["balance"], w[WM]["vesting"], w[WM]["proven"]), ("0", "0", False))
+        self.assertEqual(w[WP]["member_of"][1], {"account": "0x" + "5c" * 32, "kind": "shared",
+                                                 "classes": ["money"], "waiting": True})
+        # moves
+        self.assertEqual(sorted(moves), sorted([W1, WP, WM]))
+        self.assertTrue(moves[W1]["more"])
+        self.assertEqual(moves[WM]["moves"], [])
+        m = moves[W1]["moves"]
+        self.assertEqual(m[0], {"id": "0x" + "4e" * 32, "dir": "in", "other": OTHER, "amount": "1652910000000000",
+                                "fee": "2872000000000000", "state": "final", "safe": True,
+                                "unix": 1795646400, "final_unix": 1795646850, "error": None})
+        self.assertEqual(m[1]["held"], {"state": "waiting", "until_unix": 1799242500, "at_unix": None})
+        self.assertEqual((m[1]["final_unix"], m[1]["other"]), (None, "0x" + "6a" * 32))
+        self.assertEqual(collect._dropped, set())                 # every field fits the schema
+
+    def test_nothing_of_the_node_itself(self):
+        rec, moves, _ = collect.read_account("x", W1, NOW, IdNode(id_answers()))
+        text = json.dumps([rec, moves])
+        for word in ('"own"', "c9c9c9c9", '"key_id"', "legacyId", "docCid", "max_fee", "fee_paid_by"):
+            self.assertNotIn(word, text)
+        self.assertNotIn("Bad", text)                            # a category name with a bidi mark
+
+    def test_no_given_grants_no_request(self):
+        a = id_answers()
+        a["chain/id/ptdh/holders/%s?at=head" % PID]["data"]["gave"]["grants"] = 0
+        node = IdNode(a)
+        rec, _, n = collect.read_account("x", W1, NOW, node)
+        self.assertNotIn("chain/id/ptdh/grants/by-grantor/%s?limit=500&at=head" % PID, node.calls)
+        self.assertEqual(rec["identity"]["ptdh"]["gave"], {"count": 0, "tdh": "0", "ends_day": None})
+
+    def test_wallet_without_identity(self):
+        a = id_answers()
+        del a["chain/id/identities/by-wallet/%s?at=head" % W1]
+        node = IdNode(a)
+        rec, moves, n = collect.read_account("x", W1, NOW, node)
+        self.assertIsNone(rec["identity"])
+        self.assertEqual([x["wallet"] for x in rec["wallets"]], [W1])
+        self.assertEqual(rec["wallets"][0]["roles"], ["validator"])
+        self.assertEqual(sorted(moves), [W1])
+        self.assertEqual(n, 4)
+
+    def test_a_failed_request_fails_the_account(self):
+        a = id_answers()
+        with self.assertRaises(Exception):
+            collect.read_account("x", W1, NOW, IdNode(a, broken={"chain/account/%s" % WP}))
+
+    def build(self, st, wallets, now, node, step=0.0):
+        return collect.build_identities("x", st, wallets, now, node, clock=Clock(0, step))
+
+    def test_rotation_budget_and_cache(self):
+        a = id_answers(W1)
+        a.update({k: v for k, v in id_answers(W2).items() if k not in a})
+        a.update({k: v for k, v in id_answers(W3).items() if k not in a})
+        st = {}
+        # the clock moves 0.6 budget per look: one account read, then the budget is spent
+        node = IdNode(a)
+        ids, moves, note = self.build(st, [W1, W2, W3], NOW, node, step=collect.ID_BUDGET_S * 0.6)
+        self.assertEqual([x["wallet"] for x in ids["accounts"]], [W1])
+        self.assertIn("1 read", note)
+        self.assertIn("2 waiting", note)
+        self.assertEqual((ids["generated_unix"], ids["as_of_unix"], ids["every_s"], ids["results_due"]),
+                         (NOW, NOW, 3600, 0))
+        self.assertEqual(moves["limit"], 20)
+        self.assertEqual(sorted(moves["wallets"]), sorted([W1, WP, WM]))
+        # next run: only the ones not read yet
+        node.calls.clear()
+        ids, moves, note = self.build(st, [W1, W2, W3], NOW + 120, node)
+        self.assertEqual([x["wallet"] for x in ids["accounts"]], [W1, W2, W3])
+        self.assertEqual((ids["as_of_unix"], ids["generated_unix"]), (NOW, NOW + 120))
+        self.assertIn("chain/id/identities/by-wallet/%s?at=head" % W3, node.calls)
+        self.assertNotIn("chain/id/identities/by-wallet/%s?at=head" % W1, node.calls)
+        self.assertEqual(sorted(moves["wallets"]), sorted([W1, W2, W3, WP, WM]))
+        self.assertEqual(moves["wallets"][WP]["as_of_unix"], NOW + 120)   # the newest read of a shared wallet
+        # nothing due: only the due count is asked
+        node.calls.clear()
+        ids, _, note = self.build(st, [W1, W2, W3], NOW + 240, node)
+        self.assertEqual(node.calls, ["chain/id/decisions/due?at=head"])
+        self.assertEqual(len(ids["accounts"]), 3)
+        # an hour on, the oldest first; a failed read keeps the previous record
+        node.broken = {"chain/account/%s" % W1}
+        ids, _, note = self.build(st, [W1, W2, W3], NOW + 3600, node)
+        acc = {x["wallet"]: x for x in ids["accounts"]}
+        self.assertEqual(acc[W1]["as_of_unix"], NOW)
+        self.assertEqual(acc[W2]["as_of_unix"], NOW + 120)              # not due yet
+        ids, _, _ = self.build(st, [W1, W2, W3], NOW + 3720, node)
+        acc = {x["wallet"]: x for x in ids["accounts"]}
+        self.assertEqual((acc[W1]["as_of_unix"], acc[W2]["as_of_unix"]), (NOW, NOW + 3720))
+        # an account that left the list is dropped, and so is one not read for 6 hours
+        node.broken = {"chain/account/%s" % W1}
+        ids, _, _ = self.build(st, [W1, W2], NOW + 3600 + collect.ID_MAX_AGE_S - 3000, node)
+        self.assertEqual([x["wallet"] for x in ids["accounts"]], [W2])
+        self.assertNotIn(W3, st["idw"])
+
+    def test_three_failures_stop_the_run(self):
+        a = id_answers(W1)
+        node = IdNode(a, broken={"chain/id/identities/by-wallet/%s?at=head" % w for w in (W1, W2, W3, OTHER)})
+        ids, moves, note = self.build({}, [W1, W2, W3, OTHER], NOW, node)
+        self.assertIsNone(ids)
+        self.assertEqual(len([c for c in node.calls if "by-wallet" in c]), 3)
+
+    def test_older_node(self):
+        st = {"idw": {"keep": 1}}
+        self.assertEqual(self.build(st, [W1], NOW, IdNode({}))[:2], (None, None))
+        self.assertEqual(st, {"idw": {"keep": 1}})                 # state left as it was
+
+    def test_cache_that_does_not_fit_is_not_published(self):
+        st = {}
+        ids, _, _ = self.build(st, [W1], NOW, IdNode(id_answers()))
+        st["idw"][W1]["acct"]["wallet"] = W2                      # a record for another wallet
+        ids, _, _ = self.build(st, [W1], NOW + 60, IdNode(id_answers()))
+        self.assertIsNone(ids)
+
+    def test_sign_accepts_the_names_but_the_worker_does_not_get_them_yet(self):
+        for n in ("identities.json", "moves.json"):
+            self.assertTrue(sign.TOP.match(n))
+            self.assertFalse(any(r.match(n) for r in sign.WORKER_NAMES))
 
 
 if __name__ == "__main__":

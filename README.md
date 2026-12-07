@@ -45,6 +45,8 @@ NUA's own validator. This was found by the transparency audit of 14 November 202
 | `docs/data/history.json` | Network growth, one row per day, oldest first, the last row being today so far: `day`, `validators` and `signed` (machines listed, and machines that signed, at the day's end), `accounts` and `accounts_signed`, `w`, `continents` (machines per self-declared continent, `UNKNOWN` when none) and `software` (machines per self-declared version, `UNKNOWN` when none). Built from the day files and today's list; `generated_unix` is the collection time. `missing_days` (from 20 Nov 2026): the past days that have no row because no day file exists for them (the collector did not run that day, or the day changed more than once between two runs it saw); the node gives no past day's validator list, so such a day is not rebuilt: show it as "no data". |
 | `docs/data/health.json` | (from 20 Nov 2026) Each validating machine's vote "pulse": in which minutes of the last 24 hours its key cast at least one chain vote, read from the collecting node's `awards/network/day/<day>/blocks` route (every recorded block with the votes it carries). `minute_s` (60), `minutes` (1440), `from_unix` (start of the first minute, a multiple of 60; the last minute is the last whole minute before `generated_unix`), `known` and `machines` (per machine key code as in `validators.json`, every machine listed there). `known` and each machine's value are 1440-bit bitmaps, base64 (standard alphabet, padded; 180 bytes): bit `i` is the minute from `from_unix + 60*i` to `from_unix + 60*(i+1)`, stored in byte `i // 8`, most significant bit first (bit `i` is set when `byte[i >> 3] & (0x80 >> (i & 7))`). `known` bit 1: that minute is covered by fully recorded data; 0: unknown (before the chain started, or a minute whose votes may still be on their way: one that ends less than 15 slots (7.5 minutes) before the node's newest block, so normally about the newest 8 minutes, more when the node lags). A machine's bit 1: at least one vote of its key for a slot inside that minute (a vote counts in the minute of the slot it votes for, whatever its weight; the chain's per-day `votes` in `awards.json` leave out zero-weight votes, a handful a day); 0 in a known minute: no vote then (ordinary: a healthy machine votes about once every 4 to 5 minutes, so only a long run of 0s is a silence); in an unknown minute always 0, to be shown as "no data". Where the collecting node lacks blocks (a jump in block heights), the minutes whose votes those blocks may have carried are unknown too, a gap rather than a 0. Minutes 30 minutes behind the chain's finalized block are kept by the collector and not recounted. Not written while the collecting node has not recorded every chain day in the window in full (just after it started recording), so that unknown minutes never show when it started. |
 | `docs/data/awards.json` | The 6529 chain's awards (test currency), from the collecting node's `awards/network` routes (validator rc.18 and later): `currency`, `decimals`, `test`, and `days`, the last up to 7 chain days, newest last: `day`, `state` (`open` or `settled`), `final`, `slots`, `blocks` (the day's blocks), `award_total` (what the chain paid for the day; `null` until it settles, the next morning), `recorded` and `accounts`. Per account (`wallet`; an account with several keys is summed over them): `blocks` and `votes` (blocks it proposed and votes it cast that day, `null` when unknown) and `award` (`total`, `blocks_part`, `votes_part`, `null` for an open day). Amounts are decimal strings in the smallest unit (18 decimals). **`blocks` and `votes` count only what the collecting node recorded**: `recorded.blocks` / `recorded.votes` say `all`, `part` (it saw only part of the day, for example because it started during it) or `none` (then they are `null`). Awards are the chain's own figures, whatever the node recorded. An account with no block, no vote and nothing paid that day is left out. `live`: `as_of_unix`, `window_s` (600) and `keys`: every machine key code (as in `validators.json`) that proposed or voted in a block in the last `window_s` seconds before `as_of_unix`, with the time of its newest such block; `null` when the node recorded no blocks then. Per-account `blocks` and `votes` are published only for days the collecting node recorded in full (`recorded` = `all`); otherwise null. `live` is null when the routes cannot be read, when the node recorded no blocks in the window, or when the chain's newest block is more than 2 minutes old. `balances` (validator rc.19 and later, from the node's `chain/account/<wallet>` route, which answers the same for any account): `as_of_unix` and `accounts`, one row per validating account in `validators.json`: `wallet`, `balance` (what the account can send now), `vesting` (awarded but still vesting), `earned` (everything the chain has awarded it, all days) and `blocks` (blocks it proposed, all days), amounts as decimal strings in the smallest unit (18 decimals), like the awards. An account whose four figures are all zero is left out. The accounts are read in rotation, up to 80 per run (each run reads first the ones read longest ago), so a row can be some minutes older than the file: `as_of_unix` is the time of the OLDEST read among the rows shown. An account that leaves `validators.json` is dropped, and a row that could not be read again for an hour is no longer shown. Balances change every morning at 00:04 UTC, when the day's vesting part is released (from 18 Nov 2026: what is vesting then, and each new award, is released in equal daily parts over 90 days), and whenever an account sends or receives a transfer. `balances` is null when the node has no such route (older node). `distributed_total`: everything the chain has paid since its first day, the sum of `award_total` over every settled day (kept by the collector after a day leaves `days`), a decimal string in the smallest unit; `null` when a day since the chain's start is missing from that sum. |
+| `docs/data/identities.json` | (from 7 Dec 2026) Each validating account's identity on the 6529 chain and every wallet of it: public chain facts from the collecting node's identity and account routes, read in rotation (each account about once an hour). See "Identities and wallets" below. |
+| `docs/data/moves.json` | (from 7 Dec 2026) The last 20 transfers in and out of each wallet listed in `identities.json`, read with it. See "Identities and wallets" below. |
 | `docs/data/releases.json` | 6529's own signed release feed (from 18 Nov 2026), republished only after its 6529 signature verified (see "6529's release feed" below): `source` (`https://6529.io/validator/releases.json`), `signer` (6529's feed key, `0xf005f32cb7ecf25566b8cf6685394e0cc694b832`), `verified_unix` and `generated_unix` (when the collector last fetched and verified it, at most every 15 minutes), `feed` (the feed as 6529 published it, parsed: releases, `min_supported`, `deadline`, `checkpoints`, ...), `feed_text` (the exact text 6529 signed, as a string), `feed_sha256` (SHA-256 of those bytes, the UTF-8 of `feed_text`) and `sig` (6529's signature, `0x` + r‖s in hex). |
 | `docs/data/cycles/<day>.json` | One cycle (day number = days since 1970-01-01 UTC): `state`, `window`, `header`, `cycle_root`, `history_root`, `history_count`, `certificate` (summary: level, weights, counts, roots), `compare`, `dual_run`, `other_roots` (a count), `finalized_unix`. |
 | `docs/data/cycles/index.json` | One summary line per cycle. |
@@ -80,7 +82,7 @@ past snapshots here. `blocks.json` and `awards.json` add, for each wallet, how m
 votes it cast on the 6529 chain, when, and what the chain paid it: public facts of that
 chain, which also show when an operator's validator was running (`awards.json`'s `live`
 shows which machines voted in the last 10 minutes, and `health.json` in which minutes of the last 24 hours each machine voted). State and metro, which the network
-also carries, are not published here. There are no names beyond each account's public 6529 handle (which can be a real name, as its owner chose it on 6529), and no IP addresses.
+also carries, are not published here. `identities.json` and `moves.json` add, for each validating account, the public chain record of its identity: its other wallets, their balances, signing rules, delegations, proxy TDH and last transfers, all readable by anyone from any node. There are no names beyond each account's public 6529 handle (which can be a real name, as its owner chose it on 6529), and no IP addresses.
 
 Handles: `validators.json` and `days/` show each validating wallet's **6529 handle**,
 the public profile name its owner chose on 6529 (as `https://api.6529.io/api/identities/<wallet>`
@@ -194,6 +196,71 @@ and `collector/casa.nua.6529-network-data.plist`. Besides `state/data`, the coll
 in `state/`: `last-push` (the start time of the run that last pushed, for the 4-minute rule)
 and `worker-posted.json` (a digest of each file the data Worker last accepted, so a run sends
 only what changed, and everything once an hour).
+
+## Identities and wallets (7 Dec 2026)
+
+For every validating account in `validators.json`, `identities.json` says what the chain
+publicly says about the identity behind it, and `moves.json` the last transfers of each of
+its wallets. Everything comes from the collecting node's own public routes (no session, no
+request leaves the machine): `chain/id/identities/by-wallet/<w>`, `chain/id/ratings/totals/<id>`,
+`chain/id/policy/<id>`, `chain/id/delegations/by-holder/<id or w>`, `chain/id/ptdh/holders/<id>`,
+`chain/id/ptdh/grants/by-grantor/<id>`, `chain/id/ptdh/grants/by-grantee/<id or w>`,
+`chain/account/<w>`, `chain/account/<w>/transfers?limit=20`, `chain/id/policy/by-member/<w>`
+and, once per run, `chain/id/decisions/due`.
+
+That is about 7 requests per account plus 5 per wallet (some 6,000 for the whole list), so
+accounts are read in rotation: oldest first, each at most once an hour (`every_s`), within
+25 seconds per run. One account is read all at once or not at all (a failed request keeps its
+previous record). An account not read for 6 hours, or no longer validating, is dropped. Each
+account carries `as_of_unix` (when it was read) and `height` (the chain head of that read):
+compare an account with its own previous read, never across accounts. The collecting node's
+own account is treated like every other; the node's `own` flags and key ids are not published
+(only the 8-character key codes already in `validators.json`). Amounts are decimal strings in
+the currency's smallest unit (18 decimals, as in `awards.json`); TDH, REP and NIC are whole
+numbers as strings (REP and NIC can be negative). Days are chain days (`day * 86400` is the UTC
+start).
+
+`identities.json`: `generated_unix`, `as_of_unix` (the oldest account read published),
+`every_s` (3600), `results_due` (wave results due to be settled, network-wide, from
+`decisions/due`; `null` when unknown) and `accounts`, sorted by wallet, each:
+
+- `wallet` (the validating wallet, lower case), `as_of_unix`, `height`;
+- `identity`: `null` when the wallet belongs to no identity, else
+  - `id` (the identity's 32-byte ID), `handle` (its chain handle or `null`), `kind`, `status`,
+    `merged_into` (`null` unless merged);
+  - `level`, `level_raw`, `tdh`, `tdh_day` (the TDH day of those figures), `rep`, `rep_raters`,
+    `nic`, `nic_raters`;
+  - `top_rep`: up to 5 REP categories, highest first: `name`, `rep`, `raters`;
+  - `primary` (its primary wallet), `seat` (the wallet the identity named to validate, `null`
+    when none), `seat_default` (the chain's default seat, `null` when none);
+  - `has_rules`, and `rules`: `null` without signing rules, else `seq`, `members` (the wallets
+    the rules name), `classes` (per class of change, `money` or `policy`: `fewest` and `most`
+    signatures), `recovery`, and `pending` (a change of rules waiting: `applies_unix`,
+    `members`, `classes`, `recovery`; left out when none);
+  - `delegations` (held by the identity or any of its wallets, at most 50; `delegations_more`
+    when there were more): `holder`, `delegate`, `collection`, `use_case` (998: delegation
+    manager), `scope`, `expires_unix` (`null`: no end), `expired`, `all_tokens`, `token` (only
+    when not all tokens), `source`, `set_height`;
+  - `ptdh` (proxy TDH): `gave` and `got`, each `count`, `tdh` (sum) and `ends_day` (the nearest
+    end) over the live grants (status `pending` or `active`); `grants`, every grant read:
+    `id`, `side` (`gave` or `got`), `grantor`, `grantee_kind` (`identity` or `wallet`),
+    `grantee`, `tdh`, `end_day`, `status`, `families` (what it may be used for);
+- `wallets`: every wallet of the identity (the validating wallet first; only it when there is
+  no identity): `wallet`, `roles` (any of `validator`, `primary`, `delegation_manager`),
+  `proven` (the wallet proved its key to the identity; `null` when unknown), `balance`
+  (available), `vesting`, `earned`, `keys` (validator key codes on this wallet), `member_of`
+  (accounts whose signing rules name this wallet: `account`, `kind`, `classes`, `waiting`: a
+  change of those rules is waiting).
+
+`moves.json`: `generated_unix`, `as_of_unix` (the oldest wallet read), `limit` (20) and
+`wallets`: per wallet (lower case), `as_of_unix`, `more` (it has older transfers) and `moves`,
+newest first: `id` (transaction ID), `dir` (`in` or `out`), `other` (the counterparty), `amount`,
+`fee`, `state` (`final`, `in_block`, ...), `safe`, `unix` (block time), `final_unix` (`null` until
+final), `error` (`null` when it went through), and `held` when the amount is held for the
+receiver to claim: `state` (`waiting`, `claimed`, ...), `until_unix`, `at_unix`.
+
+Both files are signed like the others. They are not sent to the data Worker yet (it accepts
+only the names it knows): readers take them from GitHub until the Worker is updated.
 
 ## 6529's release feed (18 Nov 2026)
 

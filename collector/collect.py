@@ -34,7 +34,11 @@ api.6529.io's TDH history and the feed's signed checkpoints). Those three are th
 requests that leave this machine, all public GETs (see their sections). From 28 Nov 2026
 network.json also has `chain_roster` (five counts of the chain's award roster), read from
 the local node's own chain/roster route, which never leaves the machine. From 7 Dec 2026
-network.json also has `rules` (each chain rule's minimum version, proven by the release feed). It keeps a small state file NEXT TO the data
+network.json also has `rules` (each chain rule's minimum version, proven by the release feed).
+From 7 Dec 2026 it also writes identities.json (each validating account's identity, wallets,
+signing rules, delegations and proxy TDH) and moves.json (each such wallet's last transfers),
+read in rotation from the local node's public identity and account routes (see "Identities
+and wallets"). It keeps a small state file NEXT TO the data
 directory (never inside it): the handle cache, the day's last validator list and the
 award days that are settled, and the last balances read.
 
@@ -2615,6 +2619,379 @@ def update_app(state, now, previous=None, fetch=fetch_public, deadline=None):
     return good, note
 
 
+# ---- Identities and wallets (identities.json, moves.json) -----------------------------
+# For every validating account (validators.json), what the chain says publicly about the
+# identity behind it, from the node's identity routes (rule version 9+, validator 0.31.6),
+# which need no session and never leave this machine:
+#   chain/id/identities/by-wallet/<w>      the identity: handle, level, TDH, REP, NIC,
+#                                          wallets, primary, validator seat, rules digest
+#   chain/id/ratings/totals/<id>           REP per category (the top ID_CATEGORIES kept)
+#   chain/id/policy/<id>                   signing rules in force and a change waiting
+#   chain/id/delegations/by-holder/<x>     delegations held by the identity and each wallet
+#   chain/id/ptdh/holders/<id>             proxy TDH summary (number of grants given)
+#   chain/id/ptdh/grants/by-grantor/<id>   proxy TDH given        (read only when any)
+#   chain/id/ptdh/grants/by-grantee/<x>    proxy TDH received, by the identity and each wallet
+# and per wallet of the identity:
+#   chain/account/<w>                      balance (available), vesting, earned, validator keys
+#   chain/account/<w>/transfers?limit=20   the last transfers in and out
+#   chain/id/policy/by-member/<w>          the accounts whose rules name the wallet
+# plus once per run chain/id/decisions/due (wave results due: one count, network-wide).
+#
+# About 7 + 5 per wallet requests per account (~17 on average, ~6,000 for the whole list,
+# ~90 ms each on a Mac): too many for every run. So accounts are refreshed in rotation, oldest
+# first, each at most every ID_EVERY_S, within ID_BUDGET_S per run; a refresh is all or
+# nothing per account (any failed request keeps the account's previous record). An account
+# whose newest record is older than ID_MAX_AGE_S, or that left validators.json, is dropped.
+# Each account carries its own as_of_unix (when it was read) and height (the chain head of
+# that read), so a reader diffs one account's two reads, never two accounts.
+#
+# Every account is treated the same way, the collecting node's own included, as in
+# validators.json; the `own` flags the node adds are dropped, and so are key ids (only the
+# 8-hex key codes, already public in validators.json, are kept).
+ID_EVERY_S = 3600
+ID_BUDGET_S = 25
+ID_TIMEOUT_S = 5
+ID_MAX_AGE_S = 6 * 3600
+ID_MOVES = 20
+ID_CATEGORIES = 5
+ID_WALLETS_MOST = 16
+ID_LIST_MOST = 50                      # delegations, proxy TDH grants, accounts per wallet
+ID_NEVER_UNIX = 64060588800            # 4000-01-01: the delegation registry's "no end"
+_PTDH_PAGE = "?limit=500&at=head"
+
+ADDR = RE(r"^0x([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")   # a wallet, or an identity/shared account
+PRINCIPAL = RE(r"^0x[0-9a-fA-F]{64}$")
+WORD = RE(r"^[a-z][a-z0-9_]{0,31}$")
+RATING = RE(r"^-?[0-9]{1,80}$")       # REP and NIC can be below zero
+GRANT_ID = RE(r"^(0x[0-9a-fA-F]{1,128}|[0-9]{1,40})$")
+_NAME = re.compile(r"^[^\x00-\x1f\x7f-\x9f​-‏ -‮⁠-⁩﻿]{1,64}\Z")
+
+
+def CATEGORY(v):  # a REP category's name: anyone can make one, so no controls or bidi marks
+    return v if isinstance(v, str) and _NAME.match(v) and v.strip() == v else _BAD
+
+
+RULE_CLASS = {"class": WORD, "fewest": INT, "most": INT}
+RULES = {"seq": INT, "members": LIST(WALLET, 64), "classes": LIST(RULE_CLASS, 16),
+         "recovery": BOOL, "pending": {"applies_unix": INT, "members": LIST(WALLET, 64),
+                                       "classes": LIST(RULE_CLASS, 16), "recovery": BOOL}}
+DELEGATION = {"holder": ADDR, "delegate": WALLET, "collection": WALLET, "use_case": INT,
+              "scope": WORD, "expires_unix": INT, "expired": BOOL, "all_tokens": BOOL,
+              "token": HEX, "source": WORD, "set_height": INT}
+GRANT = {"id": GRANT_ID, "side": RE(r"^(gave|got)$"), "grantor": PRINCIPAL,
+         "grantee_kind": RE(r"^(identity|wallet)$"), "grantee": ADDR, "tdh": NUMSTR,
+         "end_day": INT, "status": WORD, "families": LIST(WORD, 8)}
+PTDH_SIDE = {"count": INT, "tdh": NUMSTR, "ends_day": INT}
+PTDH = {"gave": PTDH_SIDE, "got": PTDH_SIDE, "grants": LIST(GRANT, 2 * ID_LIST_MOST)}
+IDENTITY = {
+    "id": PRINCIPAL, "handle": HANDLE, "kind": WORD, "status": WORD,
+    "level": INT, "level_raw": NUMSTR, "tdh": NUMSTR, "tdh_day": INT,
+    "rep": RATING, "rep_raters": INT, "nic": RATING, "nic_raters": INT,
+    "top_rep": LIST({"name": CATEGORY, "rep": RATING, "raters": INT}, ID_CATEGORIES),
+    "primary": WALLET, "seat": WALLET, "seat_default": WALLET, "merged_into": PRINCIPAL,
+    "has_rules": BOOL, "rules": RULES,
+    "delegations": LIST(DELEGATION, ID_LIST_MOST), "delegations_more": BOOL,
+    "ptdh": PTDH,
+}
+MEMBER_OF = {"account": ADDR, "kind": WORD, "classes": LIST(WORD, 8), "waiting": BOOL}
+ID_WALLET = {"wallet": WALLET, "roles": LIST(RE(r"^(validator|primary|delegation_manager)$"), 3),
+             "proven": BOOL, "balance": AMOUNT, "vesting": AMOUNT, "earned": AMOUNT,
+             "keys": LIST(CODE, 64), "member_of": LIST(MEMBER_OF, ID_LIST_MOST)}
+ID_ACCOUNT = {"wallet": WALLET, "as_of_unix": INT, "height": INT, "identity": IDENTITY,
+              "wallets": LIST(ID_WALLET, ID_WALLETS_MOST)}
+MOVE = {"id": HEX, "dir": RE(r"^(in|out)$"), "other": ADDR, "amount": AMOUNT, "fee": AMOUNT,
+        "state": WORD, "safe": BOOL, "unix": INT, "final_unix": INT, "error": TEXT,
+        "held": {"state": WORD, "until_unix": INT, "at_unix": INT}}
+MOVES_WALLET = {"as_of_unix": INT, "more": BOOL, "moves": LIST(MOVE, ID_MOVES)}
+
+
+class IdRouteMissing(Exception):
+    pass
+
+
+def _ms(v):
+    return v // 1000 if INT(v) is not _BAD else None
+
+
+def _num(v):
+    """A count the node sends as a number or a decimal string, as int (None otherwise)."""
+    if INT(v) is not _BAD:
+        return v
+    return int(v) if NUMSTR(v) is not _BAD and len(v) < 19 else None
+
+
+def _lc(v):
+    return v.lower() if isinstance(v, str) else v
+
+
+def _data(r):
+    return r.get("data") if isinstance(r, dict) else None
+
+
+def _rules_of(p):
+    """{members, classes, recovery} of a policy body as policy/<id> gives it, or None."""
+    if not isinstance(p, dict):
+        return None
+    members = [_lc(m.get("address")) for m in (p.get("members") or []) if isinstance(m, dict)]
+    classes = [{"class": r.get("class"), "fewest": r.get("fewest"), "most": r.get("most")}
+               for r in (p.get("rules") or []) if isinstance(r, dict)]
+    return {"members": members, "classes": classes, "recovery": p.get("recovery") is True}
+
+
+def _delegations(rows):
+    out = []
+    for d in rows if isinstance(rows, list) else []:
+        if not isinstance(d, dict):
+            continue
+        exp = _num(d.get("expiry"))
+        rec = {"holder": _lc(d.get("holder")), "delegate": _lc(d.get("delegate")),
+               "collection": _lc(d.get("collection")), "use_case": d.get("useCase"),
+               "scope": d.get("scope"), "expires_unix": None if not exp or exp >= ID_NEVER_UNIX else exp,
+               "expired": d.get("expired"), "all_tokens": d.get("allTokens"),
+               "source": d.get("source"), "set_height": d.get("setHeight")}
+        if d.get("allTokens") is not True:
+            rec["token"] = _lc(d.get("tokenId"))
+        out.append(rec)
+    return out
+
+
+def _grants(rows, side):
+    out = []
+    for g in rows if isinstance(rows, list) else []:
+        if not isinstance(g, dict):
+            continue
+        ge = g.get("grantee") if isinstance(g.get("grantee"), dict) else {}
+        kind = ge.get("kind")
+        fam = (g.get("scope") or {}).get("families") if isinstance(g.get("scope"), dict) else None
+        out.append({"id": _lc(g.get("grantId")), "side": side, "grantor": _lc(g.get("grantor")),
+                    "grantee_kind": kind,
+                    "grantee": _lc(ge.get("wallet") if kind == "wallet" else ge.get("principalId")),
+                    "tdh": g.get("amount"), "end_day": _num(g.get("endDay")), "status": g.get("status"),
+                    "families": sorted(k for k, v in fam.items() if v) if isinstance(fam, dict) else []})
+    return out
+
+
+def _ptdh_side(grants, side):
+    live = [g for g in grants if g.get("side") == side and g.get("status") in ("pending", "active")]
+    ends = [g["end_day"] for g in live if isinstance(g.get("end_day"), int)]
+    return {"count": len(live), "tdh": str(sum(int(g["tdh"]) for g in live if NUMSTR(g.get("tdh")) is not _BAD)),
+            "ends_day": min(ends) if ends else None}
+
+
+def _move(t):
+    held = t.get("held") if isinstance(t.get("held"), dict) else None
+    rec = {"id": _lc(t.get("id")), "dir": t.get("dir"), "other": _lc(t.get("counterparty")),
+           "amount": t.get("amount"), "fee": t.get("fee"), "state": t.get("state"),
+           "safe": t.get("safe"), "unix": _ms(t.get("time")), "final_unix": _ms(t.get("final_time")),
+           "error": t.get("error")}
+    if held:
+        rec["held"] = {"state": held.get("state"), "until_unix": _ms(held.get("until")),
+                       "at_unix": _ms(held.get("at"))}
+    return rec
+
+
+def read_account(api, wallet, now, get_=None):
+    """(the identities.json record of one validating account, {wallet: moves.json entry},
+    number of requests). Raises on any failed request but a 404 (nothing there)."""
+    get_ = get_ or get
+    calls = [0]
+
+    def rd(path):
+        calls[0] += 1
+        try:
+            return get_(api, path, timeout=ID_TIMEOUT_S)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+
+    wallet = wallet.lower()
+    r = rd("chain/id/identities/by-wallet/%s?at=head" % wallet)
+    ident = _data(r) if isinstance(_data(r), dict) else None
+    read = r.get("read") if isinstance(r, dict) and isinstance(r.get("read"), dict) else {}
+    idrec, pid = None, None
+    holders = [wallet]
+    grants, delegs, more = [], [], False
+    if ident and PRINCIPAL(ident.get("principalId")) is not _BAD:
+        pid = ident["principalId"].lower()
+        lv = ident.get("level") if isinstance(ident.get("level"), dict) else {}
+        rep = ident.get("rep") if isinstance(ident.get("rep"), dict) else {}
+        nic = ident.get("nic") if isinstance(ident.get("nic"), dict) else {}
+        seat = ident.get("validatorSeat") if isinstance(ident.get("validatorSeat"), dict) else {}
+        sdef = ident.get("seatDefault") if isinstance(ident.get("seatDefault"), dict) else {}
+        _note_unknown(seat, {"account"}, "identities.answer.validatorSeat")
+        idrec = {"id": pid, "handle": ident.get("handle"), "kind": ident.get("kind"),
+                 "status": ident.get("status"), "level": lv.get("level"), "level_raw": lv.get("raw"),
+                 "tdh": lv.get("tdh"), "tdh_day": lv.get("tdhDay"),
+                 "rep": rep.get("total"), "rep_raters": rep.get("raters"),
+                 "nic": nic.get("total"), "nic_raters": nic.get("raters"),
+                 "primary": _lc(ident.get("primary")), "seat": _lc(seat.get("account")),
+                 "seat_default": _lc(sdef.get("account")), "merged_into": _lc(ident.get("mergedInto")),
+                 "has_rules": ident.get("hasPolicy") is True}
+        ws = [_lc(w) for w in (ident.get("wallets") or []) if WALLET(w) is not _BAD]
+        holders = list(dict.fromkeys([wallet] + ws))[:ID_WALLETS_MOST]
+        # REP per category, the top ones
+        cats = [c for c in (_data(rd("chain/id/ratings/totals/%s?at=head" % pid)) or [])
+                if isinstance(c, dict) and c.get("matter") == "rep" and RATING(c.get("total")) is not _BAD
+                and isinstance(c.get("category"), dict) and CATEGORY(c["category"].get("name")) is not _BAD]
+        cats.sort(key=lambda c: (-int(c["total"]), c["category"]["name"]))
+        idrec["top_rep"] = [{"name": c["category"]["name"], "rep": c["total"], "raters": c.get("raters")}
+                            for c in cats[:ID_CATEGORIES]]
+        # signing rules in force, and a change waiting
+        pol = _data(rd("chain/id/policy/%s?at=head" % pid))
+        proven = {}
+        if isinstance(pol, dict):
+            for w in pol.get("wallets") or []:
+                if isinstance(w, dict) and WALLET(w.get("address")) is not _BAD:
+                    proven[w["address"].lower()] = w.get("proven")
+            rules = _rules_of(pol.get("policy"))
+            if rules is not None:
+                rules["seq"] = _num(pol.get("seq"))
+                pend = pol.get("pending") if isinstance(pol.get("pending"), dict) else None
+                if pend:
+                    pr = _rules_of(pend.get("policy")) or {}
+                    pr["applies_unix"] = _ms(pend.get("appliesAtMs") if INT(pend.get("appliesAtMs")) is not _BAD
+                                             else _num(pend.get("appliesAtMs")))
+                    rules["pending"] = pr
+            idrec["rules"] = rules
+        # proxy TDH: given (only asked when the summary says there is any), received
+        summ = _data(rd("chain/id/ptdh/holders/%s?at=head" % pid))
+        gave_n = _num(((summ or {}).get("gave") or {}).get("grants")) if isinstance(summ, dict) else None
+        if gave_n != 0:
+            r2 = rd("chain/id/ptdh/grants/by-grantor/%s%s" % (pid, _PTDH_PAGE))
+            grants += _grants(_data(r2), "gave")[:ID_LIST_MOST]
+        r2 = rd("chain/id/ptdh/grants/by-grantee/%s%s" % (pid, _PTDH_PAGE))
+        grants += _grants(_data(r2), "got")
+        r2 = rd("chain/id/delegations/by-holder/%s?at=head" % pid)
+        delegs += _delegations(_data(r2))
+        more = more or bool(isinstance(r2, dict) and r2.get("next"))
+    else:
+        proven = {}
+    wrecs, moves = [], {}
+    for w in holders:
+        if idrec is not None:
+            r2 = rd("chain/id/ptdh/grants/by-grantee/%s%s" % (w, _PTDH_PAGE))
+            grants += _grants(_data(r2), "got")
+            r2 = rd("chain/id/delegations/by-holder/%s?at=head" % w)
+            delegs += _delegations(_data(r2))
+            more = more or bool(isinstance(r2, dict) and r2.get("next"))
+        a = rd("chain/account/%s" % w)
+        a = a if isinstance(a, dict) and _lc(a.get("account")) == w else {}
+        tot = a.get("totals") if isinstance(a.get("totals"), dict) else {}
+        codes = sorted({k.get("key_code") for k in (a.get("keys") or [])
+                        if isinstance(k, dict) and CODE(k.get("key_code")) is not _BAD})
+        pm = _data(rd("chain/id/policy/by-member/%s?at=head" % w))
+        member_of = [{"account": _lc(x.get("account")), "kind": x.get("kind"),
+                      "classes": [c for c in (x.get("classes") or []) if WORD(c) is not _BAD],
+                      "waiting": x.get("inWaitingChange") is True}
+                     for x in ((pm or {}).get("accounts") or []) if isinstance(x, dict)][:ID_LIST_MOST]
+        wrecs.append({"wallet": w, "proven": proven.get(w), "balance": a.get("available") or "0",
+                      "vesting": a.get("vesting") or "0", "earned": tot.get("earned") or "0",
+                      "keys": codes, "member_of": member_of})
+        tr = rd("chain/account/%s/transfers?limit=%d" % (w, ID_MOVES))
+        rows = tr.get("transfers") if isinstance(tr, dict) and isinstance(tr.get("transfers"), list) else []
+        moves[w] = {"as_of_unix": now, "more": bool(tr.get("more")) if isinstance(tr, dict) else False,
+                    "moves": [_move(t) for t in rows[:ID_MOVES] if isinstance(t, dict)]}
+    if idrec is not None:
+        seen, uniq = set(), []
+        for g in grants:                # a grant to a wallet can show under the identity too
+            k = (g.get("side"), g.get("id"))
+            if k not in seen:
+                seen.add(k)
+                uniq.append(g)
+        idrec["ptdh"] = {"gave": _ptdh_side(uniq, "gave"), "got": _ptdh_side(uniq, "got"),
+                         "grants": uniq[:2 * ID_LIST_MOST]}
+        seen, dl = set(), []
+        for d in delegs:
+            k = (d.get("holder"), d.get("delegate"), d.get("collection"), d.get("use_case"), d.get("token"))
+            if k not in seen:
+                seen.add(k)
+                dl.append(d)
+        idrec["delegations"] = dl[:ID_LIST_MOST]
+        idrec["delegations_more"] = more or len(dl) > ID_LIST_MOST
+        managers = {d["delegate"] for d in dl if d.get("use_case") == 998 and d.get("expired") is not True}
+    else:
+        managers = set()
+    for x in wrecs:
+        x["roles"] = [r for r, yes in (("validator", x["wallet"] == wallet),
+                                       ("primary", idrec is not None and x["wallet"] == idrec.get("primary")),
+                                       ("delegation_manager", x["wallet"] in managers)) if yes]
+    rec = {"wallet": wallet, "as_of_unix": now, "height": read.get("height"),
+           "identity": idrec, "wallets": wrecs}
+    out = clean(rec, ID_ACCOUNT, "identities.accounts[]")
+    if out is _BAD or not out.get("wallets"):
+        raise ValueError("record does not fit the schema")
+    mv = {}
+    for w, m in moves.items():
+        c = clean(m, MOVES_WALLET, "moves.wallets{}")
+        if c is not _BAD:
+            mv[w] = c
+    return out, mv, calls[0]
+
+
+def build_identities(api, state, wallets, now, get_=None, clock=time.monotonic):
+    """(identities.json, moves.json, note) as described above; (None, None, note) when the
+    node has no identity routes or nothing is known yet. Updates state["idw"]."""
+    get_ = get_ or get
+    try:
+        due = get_(api, "chain/id/decisions/due?at=head", timeout=ID_TIMEOUT_S)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None, None, "no identity routes on this node"
+        raise
+    dd = _data(due)
+    results_due = _num(dd.get("count")) if isinstance(dd, dict) else None
+    current = [w.lower() for w in wallets]
+    cache = state.get("idw") if isinstance(state.get("idw"), dict) else {}
+    cache = {w: e for w, e in cache.items()
+             if w in current and isinstance(e, dict) and INT(e.get("t")) is not _BAD
+             and 0 <= now - e["t"] <= ID_MAX_AGE_S and isinstance(e.get("acct"), dict)
+             and isinstance(e.get("moves"), dict)}
+    todo = sorted((w for w in current if w not in cache or now - cache[w]["t"] >= ID_EVERY_S),
+                  key=lambda w: (cache[w]["t"] if w in cache else -1, w))
+    started, fails, read, calls = clock(), 0, 0, 0
+    for w in todo:
+        if fails >= 3 or clock() - started > ID_BUDGET_S:
+            break
+        try:
+            rec, mv, n = read_account(api, w, now, get_)
+        except Exception:              # kept from the cache this run
+            fails += 1
+            continue
+        fails = 0
+        read += 1
+        calls += n
+        cache[w] = {"t": now, "acct": rec, "moves": mv}
+    state["idw"] = cache
+    note = "identities: %d read (%d requests, %.1f s), %d waiting" % (
+        read, calls, clock() - started, len([w for w in current if w not in cache or now - cache[w]["t"] >= ID_EVERY_S]))
+    if not cache:
+        return None, None, note
+    accounts, mwallets = [], {}
+    for w in current:
+        e = cache.get(w)
+        if not e:
+            continue
+        a = clean(e["acct"], ID_ACCOUNT, "identities.accounts[]")
+        if a is _BAD or a.get("wallet") != w:
+            continue
+        accounts.append(a)
+        for mw, m in e["moves"].items():
+            c = clean(m, MOVES_WALLET, "moves.wallets{}")
+            if WALLET(mw) is not _BAD and c is not _BAD and \
+                    (mw not in mwallets or c["as_of_unix"] > mwallets[mw]["as_of_unix"]):
+                mwallets[mw] = c
+    if not accounts:
+        return None, None, note
+    accounts.sort(key=lambda x: x["wallet"])
+    oldest = min(x["as_of_unix"] for x in accounts)
+    ids = {"generated_unix": now, "as_of_unix": oldest, "every_s": ID_EVERY_S,
+           "results_due": results_due, "accounts": accounts}
+    moves = {"generated_unix": now, "as_of_unix": min(m["as_of_unix"] for m in mwallets.values())
+             if mwallets else oldest, "limit": ID_MOVES, "wallets": mwallets}
+    return ids, moves, note
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, help="site data directory")
@@ -2842,6 +3219,20 @@ def main():
         print("health.json not written: %s" % type(e).__name__, file=sys.stderr)
     if health:
         write_json(os.path.join(out, "health.json"), health)
+    # Identity and wallets of each validating account, and their recent transfers (see
+    # "Identities and wallets"). Optional: refreshed in rotation within ID_BUDGET_S; any
+    # failure leaves both files as they were.
+    try:
+        if vals:
+            idf, moves, note = build_identities(a.api, state, [x["wallet"] for x in vals["accounts"]],
+                                                int(time.time()))
+            if note:
+                print(note, file=sys.stderr)
+            if idf and moves:
+                write_json(os.path.join(out, "identities.json"), idf)
+                write_json(os.path.join(out, "moves.json"), moves)
+    except Exception as e:             # never let these two files stop the others
+        print("identities.json/moves.json not written: %s" % type(e).__name__, file=sys.stderr)
     if vals:
         try:
             update_handles(state, [x["wallet"].lower() for x in vals["accounts"]], int(time.time()))
