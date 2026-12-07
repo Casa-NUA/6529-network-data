@@ -33,7 +33,8 @@ signature verifies, and adds network.json `crosscheck` ("6529 agrees", against
 api.6529.io's TDH history and the feed's signed checkpoints). Those three are the only
 requests that leave this machine, all public GETs (see their sections). From 28 Nov 2026
 network.json also has `chain_roster` (five counts of the chain's award roster), read from
-the local node's own chain/roster route, which never leaves the machine. It keeps a small state file NEXT TO the data
+the local node's own chain/roster route, which never leaves the machine. From 7 Dec 2026
+network.json also has `rules` (each chain rule's minimum version, proven by the release feed). It keeps a small state file NEXT TO the data
 directory (never inside it): the handle cache, the day's last validator list and the
 award days that are settled, and the last balances read.
 
@@ -2295,7 +2296,120 @@ def update_releases(out, state, now, fetch=fetch_public, deadline=None):
         return "releases.json: does not fit the schema, previous file kept"
     write_json(path, rec)
     st["sequence"] = feed["sequence"]
+    try:
+        note_rules(state, feed)
+    except Exception as e:             # never let the rules table stop the release feed
+        print("rules not noted: %s" % type(e).__name__, file=sys.stderr)
     return None
+
+
+# ---- Rule minimums (network.json `rules`, from 7 Dec 2026) ------------------------------
+# The release feed only ever says the CURRENT `min_supported` and `deadline`, plus
+# `rule_starts` [{rule_version, day}]. A rule's minimum version is proven only when one
+# verified feed has `deadline` == 00:00Z of a `rule_starts` day: then that day's rule is the
+# one "older versions stop following". Any other deadline (e.g. 0.31.3's 15:00Z) proves
+# nothing and is ignored. Each rule is recorded once, at first sighting, and never
+# overwritten. Published as network.json
+#   "rules": [{"rule_version": int, "start_unix": int, "min": "0.31.6", "with": "0.31.6"}]
+# sorted by rule_version; `with` = the newest release in the feed that first proved it.
+# Readers must treat the field as optional (and an unknown rule as "minimum not known").
+# RULES_SEED: v10-v13, before this code existed, checked against the git history of
+# docs/data/releases.json (each from a verified feed with deadline 00:00Z of that day and
+# "older versions stop following the 6529 chain"; v10's feed predates `rule_starts`, whose
+# first appearance on 4 Dec lists v10 on 4 Dec, and 0.31.1's signed notes name it too).
+RULES_SEED = {
+    10: {"start_unix": 1796342400, "min": "0.31.1", "with": "0.31.1"},   # 2026-12-04 00:00Z
+    11: {"start_unix": 1796428800, "min": "0.31.2", "with": "0.31.2"},   # 2026-12-05 00:00Z
+    12: {"start_unix": 1796601600, "min": "0.31.5", "with": "0.31.5"},   # 2026-12-07 00:00Z
+    13: {"start_unix": 1796688000, "min": "0.31.6", "with": "0.31.6"},   # 2026-12-08 00:00Z
+}
+RULE_VERSION_STR = RE(r"^\d{1,4}\.\d{1,4}\.\d{1,4}(-rc\.\d{1,4})?\Z")
+RULE = {"rule_version": INT, "start_unix": INT, "min": RULE_VERSION_STR, "with": RULE_VERSION_STR}
+RULES_MAX = 500
+_DAY_RX = re.compile(r"^(\d{4})-(\d{2})-(\d{2})\Z")
+_DEADLINE_RX = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?Z\Z")
+
+
+def _utc(rx, s):
+    """Unix time of a strict UTC date or date-time string; None when it does not parse."""
+    m = rx.match(s) if isinstance(s, str) else None
+    if not m:
+        return None
+    try:
+        parts = [int(x or 0) for x in m.groups()] + [0, 0, 0]
+        y, mo, d, h, mi, se = parts[:6]
+        if not (1 <= mo <= 12 and 1 <= d <= 31 and h < 24 and mi < 60 and se < 60):
+            return None
+        return calendar.timegm((y, mo, d, h, mi, se, 0, 0, 0))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _vkey(v):
+    """Sort key of a release version ("0.31.6", "0.1.0-rc.25"); a final release sorts above
+    its own release candidates."""
+    main, _, rc = v.partition("-rc.")
+    return tuple(int(x) for x in main.split(".")) + ((int(rc),) if rc else (1 << 30,))
+
+
+def rules_from_feed(feed):
+    """{rule_version: {start_unix, min, with}} that this verified feed proves (see above)."""
+    if not isinstance(feed, dict):
+        return {}
+    minimum = RULE_VERSION_STR(feed.get("min_supported"))
+    deadline = _utc(_DEADLINE_RX, feed.get("deadline"))
+    starts = feed.get("rule_starts")
+    if minimum is _BAD or deadline is None or deadline % 86400 or not isinstance(starts, list):
+        return {}
+    versions = [r.get("version") for r in (feed.get("releases") or []) if isinstance(r, dict)]
+    versions = [v for v in versions if RULE_VERSION_STR(v) is not _BAD]
+    newest = max(versions, key=_vkey) if versions else None
+    out = {}
+    for s in starts[:RULES_MAX]:
+        if not isinstance(s, dict):
+            continue
+        rv = INT(s.get("rule_version"))
+        if rv is _BAD or _utc(_DAY_RX, s.get("day")) != deadline:
+            continue
+        e = {"start_unix": deadline, "min": minimum}
+        if newest:
+            e["with"] = newest
+        out[rv] = e
+    return out
+
+
+def note_rules(state, feed):
+    """Add to state["rules"] each rule `feed` proves that is not known yet (seed or state);
+    an entry is never overwritten. Returns the rule versions added."""
+    known = state.get("rules")
+    known = known if isinstance(known, dict) else {}
+    state["rules"] = known
+    added = []
+    for rv, e in sorted(rules_from_feed(feed).items()):
+        if rv in RULES_SEED or str(rv) in known or len(known) >= RULES_MAX:
+            continue
+        known[str(rv)] = e
+        added.append(rv)
+    return added
+
+
+def rules_table(state):
+    """network.json `rules`: the seed plus every valid rule in the state, by rule_version."""
+    table = dict(RULES_SEED)
+    known = state.get("rules") if isinstance(state, dict) else None
+    for k, e in (known.items() if isinstance(known, dict) else ()):
+        try:
+            rv = int(k)
+        except (TypeError, ValueError):
+            continue
+        if str(rv) == k and rv >= 0 and rv not in table and isinstance(e, dict):
+            table[rv] = e
+    out = []
+    for rv in sorted(table):
+        r = clean(dict(table[rv], rule_version=rv), RULE, "network.rules[]")
+        if r is not _BAD and all(k in r for k in ("rule_version", "start_unix", "min")):
+            out.append(r)
+    return out
 
 
 # ---- "6529 agrees": our cycle against 6529's own public numbers -------------------------
@@ -2636,6 +2750,12 @@ def main():
         roster = None
     if roster:
         net["chain_roster"] = roster
+    # Each rule's minimum version (see "Rule minimums"). Refreshed again below once the release
+    # feed has been read. Optional for readers.
+    try:
+        net["rules"] = rules_table(state)
+    except Exception as e:             # never let this optional field stop the run
+        print("rules not read: %s" % type(e).__name__, file=sys.stderr)
     write_json(os.path.join(out, "network.json"), net)
 
     # The 6529 chain (rc.16+). Optional: older nodes have no /chain.
@@ -2737,6 +2857,13 @@ def main():
             print(note, file=sys.stderr)
     except Exception as e:
         print("releases.json not updated: %s" % type(e).__name__, file=sys.stderr)
+    try:
+        rules = rules_table(state)
+        if rules != net.get("rules"):
+            net["rules"] = rules
+            write_json(os.path.join(out, "network.json"), net)
+    except Exception as e:
+        print("rules not updated: %s" % type(e).__name__, file=sys.stderr)
     try:
         cc = update_crosscheck(out, state, today, int(time.time()), deadline=deadline)
         if cc != net.get("crosscheck"):

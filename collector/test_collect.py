@@ -1744,6 +1744,122 @@ CP_20765 = {"day": 20765, "header": {"cutoff_number": 26366423},
             "certificate": {"roster_root": "0x2db9324bdb49861d29d48220b6f9defb2721371d2b740fc5f3b5dff52a09cd6d"}}
 
 
+def rules_feed(min_supported="0.31.6", deadline="2026-12-08T00:00:00Z", starts=None, newest="0.31.6"):
+    """A release feed (as parsed after verification) in the shape 6529 used on 7 Dec 2026."""
+    if starts is None:
+        starts = [{"chain": "0x" + "f2" * 32, "day": "2026-12-%02d" % d, "rule_version": v}
+                  for v, d in ((10, 4), (11, 5), (12, 7), (13, 8), (14, 9))]
+    return {"format": 1, "sequence": 1796635985, "min_supported": min_supported,
+            "deadline": deadline, "rule_starts": starts,
+            "releases": [{"version": newest}, {"version": "0.31.5"}, {"version": "0.1.0-rc.25"}]}
+
+
+class RuleMinimums(unittest.TestCase):
+    """network.json `rules` (7 Dec 2026): each rule's minimum, only when a verified feed's
+    deadline is 00:00Z of that rule's start day; never overwritten."""
+
+    def test_seed(self):
+        table = collect.rules_table({})
+        self.assertEqual([(r["rule_version"], r["min"]) for r in table],
+                         [(10, "0.31.1"), (11, "0.31.2"), (12, "0.31.5"), (13, "0.31.6")])
+        for r in table:
+            self.assertEqual(set(r), {"rule_version", "start_unix", "min", "with"})
+            self.assertEqual(r["start_unix"] % 86400, 0)
+        self.assertEqual(table[3]["start_unix"], collect.calendar.timegm((2026, 12, 8, 0, 0, 0)))
+        self.assertEqual(table[0]["start_unix"], collect.calendar.timegm((2026, 12, 4, 0, 0, 0)))
+
+    def test_deadline_at_rule_start_records(self):
+        st = {}
+        feed = rules_feed("0.31.7", "2026-12-09T00:00:00Z", newest="0.31.7")
+        self.assertEqual(collect.note_rules(st, feed), [14])
+        self.assertEqual(st["rules"], {"14": {"start_unix": collect.calendar.timegm((2026, 12, 9, 0, 0, 0)),
+                                              "min": "0.31.7", "with": "0.31.7"}})
+        self.assertEqual(collect.rules_table(st)[-1],
+                         {"rule_version": 14, "start_unix": 1796774400, "min": "0.31.7", "with": "0.31.7"})
+        # survives a JSON round trip of the state file
+        self.assertEqual(collect.rules_table(json.loads(json.dumps(st))), collect.rules_table(st))
+
+    def test_15h_deadline_proves_nothing(self):
+        # 0.31.3: deadline 5 Dec 15:00Z, no rule change at that time
+        st = {}
+        starts = [{"day": "2026-12-05", "rule_version": 11}, {"day": "2026-12-06", "rule_version": 99}]
+        self.assertEqual(collect.note_rules(st, rules_feed("0.31.3", "2026-12-05T15:00:00Z", starts)), [])
+        self.assertEqual(collect.note_rules(st, rules_feed("0.31.3", "2026-12-06T00:00:01Z", starts)), [])
+        self.assertEqual(st["rules"], {})
+
+    def test_no_matching_day_or_no_deadline(self):
+        st = {}
+        for feed in (rules_feed(deadline="2026-12-10T00:00:00Z"), rules_feed(deadline=None),
+                     rules_feed(deadline="tomorrow"), rules_feed(min_supported=None),
+                     rules_feed(min_supported="0.31.6\n"), rules_feed(starts="x"),
+                     dict(rules_feed(), rule_starts=None), "not a feed", None):
+            self.assertEqual(collect.note_rules(st, feed), [], feed)
+        self.assertEqual(collect.rules_table(st), collect.rules_table({}))
+
+    def test_never_overwritten(self):
+        st = {}
+        late = "2026-12-09T00:00:00Z"
+        self.assertEqual(collect.note_rules(st, rules_feed("0.31.7", late, newest="0.31.7")), [14])
+        # a later feed with the same deadline but a higher minimum changes nothing
+        self.assertEqual(collect.note_rules(st, rules_feed("0.31.8", late, newest="0.31.8")), [])
+        self.assertEqual(st["rules"]["14"]["min"], "0.31.7")
+        # nor can a feed change a seeded rule (v13 starts 8 Dec)
+        self.assertEqual(collect.note_rules(st, rules_feed("0.31.9", "2026-12-08T00:00:00Z")), [])
+        self.assertEqual([r["min"] for r in collect.rules_table(st) if r["rule_version"] == 13], ["0.31.6"])
+        # the live 7 Dec feed itself adds nothing (v13 is seeded)
+        self.assertEqual(collect.note_rules({}, rules_feed()), [])
+
+    def test_with_is_newest_release(self):
+        st = {}
+        feed = rules_feed("0.31.7", "2026-12-09T00:00:00Z", newest="0.31.10")
+        collect.note_rules(st, feed)
+        self.assertEqual(st["rules"]["14"]["with"], "0.31.10")       # by version, not by text
+        st = {}
+        collect.note_rules(st, dict(feed, releases=[{"version": "bad"}]))
+        self.assertNotIn("with", st["rules"]["14"])
+        self.assertNotIn("with", collect.rules_table(st)[-1])
+        self.assertLess(collect._vkey("0.1.0-rc.25"), collect._vkey("0.1.0"))
+        self.assertLess(collect._vkey("0.31.9"), collect._vkey("0.31.10"))
+
+    def test_bad_state_entries_dropped(self):
+        st = {"rules": {"14": {"start_unix": 1796774400, "min": "x y"}, "015": {"start_unix": 1, "min": "0.1.1"},
+                        "abc": {}, "16": "nope", "17": {"min": "0.32.0"},
+                        "18": {"start_unix": 1796947200, "min": "0.32.0"}}}
+        self.assertEqual([r["rule_version"] for r in collect.rules_table(st)], [10, 11, 12, 13, 18])
+        self.assertEqual(collect.rules_table({"rules": "x"}), collect.rules_table({}))
+        # a state entry can never replace a seeded rule
+        self.assertEqual(collect.rules_table({"rules": {"10": {"start_unix": 1, "min": "9.9.9"}}}),
+                         collect.rules_table({}))
+
+    def test_update_releases_notes_rules(self):
+        # the signature is checked elsewhere; here the verified feed is a 7 Dec style one
+        out = tempfile.mkdtemp()
+        real = collect.verify_release_feed
+        feed = rules_feed("0.31.7", "2026-12-09T00:00:00Z", newest="0.31.7")
+        try:
+            collect.verify_release_feed = lambda a, b: (feed, json.dumps(feed), "0x" + "ab" * 64)
+            st = {}
+            web = FakeWeb({collect.RELEASES_URL: b"{}", collect.RELEASES_SIG_URL: b"{}"})
+            self.assertIsNone(collect.update_releases(out, st, NOW, fetch=web))
+            self.assertEqual(st["rules"]["14"]["min"], "0.31.7")
+            # an older feed (rollback) is never used for the table
+            st2 = {"releases": {"sequence": feed["sequence"] + 1}}
+            self.assertIn("older", collect.update_releases(out, st2, NOW, fetch=web))
+            self.assertNotIn("rules", st2)
+        finally:
+            collect.verify_release_feed = real
+            shutil.rmtree(out)
+        # the real 18 Nov feed (deadline 19 Nov 20:00Z, no rule_starts) proves nothing
+        out = tempfile.mkdtemp()
+        try:
+            st = {}
+            collect.update_releases(out, st, NOW, fetch=FakeWeb(
+                {collect.RELEASES_URL: REAL_FEED, collect.RELEASES_SIG_URL: REAL_SIG}))
+            self.assertEqual(st.get("rules"), {})
+        finally:
+            shutil.rmtree(out)
+
+
 class CrossCheck(unittest.TestCase):
     def setUp(self):
         self.out = tempfile.mkdtemp()
