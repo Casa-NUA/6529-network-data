@@ -2603,10 +2603,11 @@ class Identities(unittest.TestCase):
         ids, _, _ = self.build(st, [W1], NOW + 60, IdNode(id_answers()))
         self.assertIsNone(ids)
 
-    def test_sign_accepts_the_names_but_the_worker_does_not_get_them_yet(self):
+    def test_sign_and_the_worker_take_the_names(self):
+        # data-worker/data.js NAMES has them (Worker 71cd75e5), so the batch carries them.
         for n in ("identities.json", "moves.json"):
             self.assertTrue(sign.TOP.match(n))
-            self.assertFalse(any(r.match(n) for r in sign.WORKER_NAMES))
+            self.assertTrue(any(r.match(n) for r in sign.WORKER_NAMES))
 
 
 if __name__ == "__main__":

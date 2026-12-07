@@ -144,9 +144,9 @@ def write_text(path, text):
 
 
 # The names the data Worker accepts (data-worker/data.js), and how many day files it keeps.
-# identities.json and moves.json are signed but not sent yet: the deployed Worker refuses a
-# batch holding a name it does not know. Add them here only once data.js NAMES has them.
-WORKER_NAMES = (re.compile(r"^(network|validators|blocks|blockdays|awarddays|chain|awards|history|releases|health)\.json$"),
+# A name here must be in data.js NAMES first: the deployed Worker refuses a batch holding a
+# name it does not know (identities/moves: Worker version 71cd75e5, 7 Dec 2026).
+WORKER_NAMES = (re.compile(r"^(network|validators|blocks|blockdays|awarddays|chain|awards|history|releases|health|identities|moves)\.json$"),
                 re.compile(r"^cycles/(index|[0-9]{5})\.json$"),
                 re.compile(r"^days/(index|[0-9]{5})\.json$"))
 WORKER_KEEP = {"days": 60, "cycles": 40}
