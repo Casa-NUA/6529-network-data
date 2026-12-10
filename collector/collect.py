@@ -2310,17 +2310,22 @@ def update_releases(out, state, now, fetch=fetch_public, deadline=None):
 # ---- Rule minimums (network.json `rules`, from 7 Dec 2026) ------------------------------
 # The release feed only ever says the CURRENT `min_supported` and `deadline`, plus
 # `rule_starts` [{rule_version, day}]. A rule's minimum version is proven only when one
-# verified feed has `deadline` == 00:00Z of a `rule_starts` day: then that day's rule is the
-# one "older versions stop following". Any other deadline (e.g. 0.31.3's 15:00Z) proves
-# nothing and is ignored. Each rule is recorded once, at first sighting, and never
+# verified feed, published before it, has `deadline` == 00:00Z of a `rule_starts` day: then
+# that day's rule is the one older versions stop at. Any other deadline (e.g. 0.31.3's
+# 15:00Z) proves nothing and is ignored. Each rule is recorded once, at first sighting, and never
 # overwritten. Published as network.json
 #   "rules": [{"rule_version": int, "start_unix": int, "min": "0.31.6", "with": "0.31.6"}]
 # sorted by rule_version; `with` = the newest release in the feed that first proved it.
 # Readers must treat the field as optional (and an unknown rule as "minimum not known").
-# Review fix F1 (7 Dec 2026):
-#  - a rule is recorded only when `deadline_reason` carries the hard-stop wording ("older
-#    versions stop following the 6529 chain"); a soft deadline ("... stop earning", "installs
-#    it right away") proves nothing;
+# Review fix F1 (7 Dec 2026), changed 10 Dec 2026:
+#  - no wording is read. Until 10 Dec a rule also needed the sentence "older versions stop
+#    following the 6529 chain" in `deadline_reason`; 0.31.7 said the same thing in other words
+#    and rule 15 was never recorded. The proof is now only the feed's structure: the deadline
+#    is 00:00Z of the rule's start day, and the feed was published before that moment
+#    (`sequence`, 6529's publication time in Unix seconds, < deadline and no more than
+#    RULE_ANNOUNCE_MAX_S before it). A feed published at or
+#    after the deadline proves nothing: it can neither add a rule nor make one conflicting
+#    (e.g. a later release that raises `min_supported` and still carries the old deadline);
 #  - every verified feed is checked against each stored rule (seed included): if it lists that
 #    rule_version on another day, or proves another minimum for it, the rule becomes
 #    "conflicting" (state["rule_conflicts"][rv] = {reason, since}) and is left out of
@@ -2336,13 +2341,18 @@ RULES_SEED = {
     11: {"start_unix": 1796428800, "min": "0.31.2", "with": "0.31.2"},   # 2026-12-05 00:00Z
     12: {"start_unix": 1796601600, "min": "0.31.5", "with": "0.31.5"},   # 2026-12-07 00:00Z
     13: {"start_unix": 1796688000, "min": "0.31.6", "with": "0.31.6"},   # 2026-12-08 00:00Z
+    # v15: lost to the wording check; the verified feed of 2026-12-08T13:49:12Z (sequence
+    # 1796737752, in this repo's history of docs/data/releases.json) had min 0.31.7, deadline
+    # 2026-12-10T00:00:00Z and rule 15 on 2026-12-10. v14 (9 Dec) never had a deadline of its
+    # own: minimum not known.
+    15: {"start_unix": 1796860800, "min": "0.31.7", "with": "0.31.7"},   # 2026-12-10 00:00Z
 }
+RULE_ANNOUNCE_MAX_S = 60 * 86400       # a feed proves a rule only within 60 days before its start
 RULE_VERSION_STR = RE(r"^\d{1,4}\.\d{1,4}\.\d{1,4}(-rc\.\d{1,4})?\Z")
 RULE = {"rule_version": INT, "start_unix": INT, "min": RULE_VERSION_STR, "with": RULE_VERSION_STR}
 RULES_MAX = 500
 _DAY_RX = re.compile(r"^(\d{4})-(\d{2})-(\d{2})\Z")
 _DEADLINE_RX = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?Z\Z")
-_HARD_STOP_RX = re.compile(r"older versions stop following the 6529 chain", re.I)
 
 
 def _utc(rx, s):
@@ -2376,8 +2386,10 @@ def rules_from_feed(feed):
     starts = feed.get("rule_starts")
     if minimum is _BAD or deadline is None or deadline % 86400 or not isinstance(starts, list):
         return {}
-    reason = feed.get("deadline_reason")
-    if not isinstance(reason, str) or not _HARD_STOP_RX.search(reason):
+    seq = INT(feed.get("sequence"))
+    # announced before the rule started, and `sequence` really is a publication time (a small
+    # counter or milliseconds would not fall in the window, and then nothing is proven)
+    if seq is _BAD or not deadline - RULE_ANNOUNCE_MAX_S < seq < deadline:
         return {}
     versions = [r.get("version") for r in (feed.get("releases") or []) if isinstance(r, dict)]
     versions = [v for v in versions if RULE_VERSION_STR(v) is not _BAD]

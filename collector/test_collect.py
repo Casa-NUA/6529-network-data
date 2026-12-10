@@ -1746,6 +1746,8 @@ CP_20765 = {"day": 20765, "header": {"cutoff_number": 26366423},
 
 HARD = "Update before Tue 8 Dec 00:00 UTC. From then on, older versions stop following the 6529 chain."
 SOFT = "Update before Tue 8 Dec 00:00 UTC. From then on, older versions stop earning."
+NEW_WORDING = ("From Thursday 10 December at 00:00 UTC, the 6529 network runs on new rules, and a "
+               "validator on 0.31.6 or older stops until it updates.")
 
 
 def rules_feed(min_supported="0.31.6", deadline="2026-12-08T00:00:00Z", starts=None, newest="0.31.6",
@@ -1759,6 +1761,11 @@ def rules_feed(min_supported="0.31.6", deadline="2026-12-08T00:00:00Z", starts=N
             "releases": [{"version": newest}, {"version": "0.31.5"}, {"version": "0.1.0-rc.25"}]}
 
 
+def rule_row(st, rv):
+    """The published network.json row of rule `rv`, or None."""
+    return next((r for r in collect.rules_table(st) if r["rule_version"] == rv), None)
+
+
 class RuleMinimums(unittest.TestCase):
     """network.json `rules` (7 Dec 2026): each rule's minimum, only when a verified feed's
     deadline is 00:00Z of that rule's start day; never overwritten."""
@@ -1766,7 +1773,8 @@ class RuleMinimums(unittest.TestCase):
     def test_seed(self):
         table = collect.rules_table({})
         self.assertEqual([(r["rule_version"], r["min"]) for r in table],
-                         [(10, "0.31.1"), (11, "0.31.2"), (12, "0.31.5"), (13, "0.31.6")])
+                         [(10, "0.31.1"), (11, "0.31.2"), (12, "0.31.5"), (13, "0.31.6"), (15, "0.31.7")])
+        self.assertEqual(table[4]["start_unix"], collect.calendar.timegm((2026, 12, 10, 0, 0, 0)))
         for r in table:
             self.assertEqual(set(r), {"rule_version", "start_unix", "min", "with"})
             self.assertEqual(r["start_unix"] % 86400, 0)
@@ -1779,7 +1787,7 @@ class RuleMinimums(unittest.TestCase):
         self.assertEqual(collect.note_rules(st, feed), [14])
         self.assertEqual(st["rules"], {"14": {"start_unix": collect.calendar.timegm((2026, 12, 9, 0, 0, 0)),
                                               "min": "0.31.7", "with": "0.31.7"}})
-        self.assertEqual(collect.rules_table(st)[-1],
+        self.assertEqual(rule_row(st, 14),
                          {"rule_version": 14, "start_unix": 1796774400, "min": "0.31.7", "with": "0.31.7"})
         # survives a JSON round trip of the state file
         self.assertEqual(collect.rules_table(json.loads(json.dumps(st))), collect.rules_table(st))
@@ -1816,22 +1824,77 @@ class RuleMinimums(unittest.TestCase):
         self.assertEqual(st["rule_conflicts"], {})
         self.assertEqual(collect.rules_table(st), collect.rules_table({}))
 
-    def test_soft_deadline_wording_proves_nothing(self):
-        for reason in (SOFT, "Update before Sat 5 Dec 15:00 UTC. A validator past this date installs it right away.",
-                       None, "", 7, "older versions stop following"):
+    def test_no_wording_is_read(self):
+        # 10 Dec 2026: 0.31.7's reason used other words and rule 15 was lost; the text no longer counts
+        for reason in (HARD, SOFT, NEW_WORDING, None, "", 7):
             st = {}
             self.assertEqual(collect.note_rules(st, rules_feed("0.31.7", "2026-12-09T00:00:00Z",
-                                                               reason=reason), NOW), [], reason)
-            self.assertEqual(st["rules"], {})
+                                                               reason=reason), NOW), [14], reason)
             self.assertEqual(st["rule_conflicts"], {})
-        # nor can a soft feed make a seeded rule conflicting by its minimum (it proves nothing)
+
+    def test_real_feeds_of_8_and_10_dec(self):
+        starts = [{"day": "2026-12-%02d" % d, "rule_version": v}
+                  for v, d in ((10, 4), (11, 5), (12, 7), (13, 8), (14, 9), (15, 10))]
+        # the 0.31.7 feed (8 Dec) agrees with the seeded rule 15: nothing new, no conflict
         st = {}
-        collect.note_rules(st, rules_feed("0.31.9", "2026-12-08T00:00:00Z", reason=SOFT), NOW)
+        feed = rules_feed("0.31.7", "2026-12-10T00:00:00Z", starts, newest="0.31.7",
+                          reason=NEW_WORDING, sequence=1796737752)
+        self.assertEqual(collect.rules_from_feed(feed),
+                         {15: {"start_unix": 1796860800, "min": "0.31.7", "with": "0.31.7"}})
+        self.assertEqual(collect.note_rules(st, feed, NOW), [])
         self.assertEqual(st["rule_conflicts"], {})
-        # the wording is matched without case
+        # the 0.31.8 feed (10 Dec 11:23Z): no deadline at all, proves nothing, no conflict
+        feed = rules_feed("0.31.7", None, starts, newest="0.31.8", reason=None, sequence=1796901794)
+        self.assertEqual(collect.note_rules(st, feed, NOW), [])
+        self.assertEqual(st["rule_conflicts"], {})
+        self.assertEqual(collect.rules_table(st), collect.rules_table({}))
+        self.assertEqual(rule_row(st, 15),
+                         {"rule_version": 15, "start_unix": 1796860800, "min": "0.31.7", "with": "0.31.7"})
+        self.assertIsNone(rule_row(st, 14))                 # never had a deadline of its own
+
+    def test_sequence_must_be_a_recent_publication_time(self):
+        late = "2026-12-09T00:00:00Z"                                   # 1796774400
+        ok = (1796774399, 1796774400 - collect.RULE_ANNOUNCE_MAX_S + 1)
+        bad = (42, 1796774400 - collect.RULE_ANNOUNCE_MAX_S, 1796737752000, True)
+        for seq in ok:
+            self.assertEqual(collect.note_rules({}, rules_feed("0.31.7", late, sequence=seq), NOW), [14], seq)
+        for seq in bad:
+            st = {}
+            self.assertEqual(collect.note_rules(st, rules_feed("0.31.7", late, sequence=seq), NOW), [], seq)
+            self.assertEqual(st["rule_conflicts"], {})
+
+    def test_late_feed_cannot_end_a_conflict_but_can_start_a_day_conflict(self):
+        late = "2026-12-09T00:00:00Z"
         st = {}
-        self.assertEqual(collect.note_rules(st, rules_feed("0.31.7", "2026-12-09T00:00:00Z",
-                                                           reason=HARD.upper()), NOW), [14])
+        collect.note_rules(st, rules_feed("0.31.7", late, newest="0.31.7"), NOW)
+        collect.note_rules(st, rules_feed("0.31.8", late, sequence=1796700000), NOW)      # conflict
+        self.assertIn("14", st["rule_conflicts"])
+        collect.note_rules(st, rules_feed("0.31.8", late, sequence=1796800000), NOW)      # after the deadline
+        self.assertIn("14", st["rule_conflicts"])
+        # a late feed that lists a recorded rule on another day still makes it conflicting
+        moved = [{"day": "2026-12-%02d" % d, "rule_version": v} for v, d in ((13, 11),)]
+        st = {}
+        collect.note_rules(st, rules_feed("0.31.8", None, moved, sequence=1796901794), NOW)
+        self.assertEqual(set(st["rule_conflicts"]), {"13"})
+
+    def test_feed_published_after_the_deadline_proves_nothing(self):
+        late = "2026-12-09T00:00:00Z"                                   # 1796774400
+        for seq in (1796774400, 1796800000, 0, -5, None, "x"):
+            st = {}
+            self.assertEqual(collect.note_rules(st, rules_feed("0.31.7", late, sequence=seq), NOW), [], seq)
+            self.assertEqual(st["rules"], {})
+        # a later release that raises the minimum and still carries the old deadline does not
+        # make the recorded rule conflicting
+        st = {}
+        self.assertEqual(collect.note_rules(st, rules_feed("0.31.7", late, newest="0.31.7"), NOW), [14])
+        self.assertEqual(collect.note_rules(st, rules_feed("0.31.8", late, newest="0.31.8",
+                                                           sequence=1796800000), NOW), [])
+        self.assertEqual(st["rule_conflicts"], {})
+        self.assertEqual(rule_row(st, 14)["min"], "0.31.7")
+        # nor a seeded one
+        st = {}
+        collect.note_rules(st, rules_feed("0.31.9", "2026-12-08T00:00:00Z", sequence=1796700000), NOW)
+        self.assertEqual(st["rule_conflicts"], {})
 
     def test_minimum_raised_or_lowered_conflicts(self):
         late = "2026-12-09T00:00:00Z"
@@ -1850,9 +1913,9 @@ class RuleMinimums(unittest.TestCase):
             self.assertIn("14", st["rule_conflicts"])
             # a later feed that proves it again ends the conflict with its own proof
             self.assertEqual(collect.note_rules(st, rules_feed(other, late, newest="0.31.9",
-                                                               sequence=1796800000), NOW + 180), [14])
+                                                               sequence=1796750000), NOW + 180), [14])
             self.assertEqual(st["rule_conflicts"], {})
-            self.assertEqual(collect.rules_table(st)[-1],
+            self.assertEqual(rule_row(st, 14),
                              {"rule_version": 14, "start_unix": 1796774400, "min": other, "with": "0.31.9"})
             # survives a JSON round trip
             self.assertEqual(collect.rules_table(json.loads(json.dumps(st))), collect.rules_table(st))
@@ -1862,12 +1925,12 @@ class RuleMinimums(unittest.TestCase):
         st = {}
         self.assertEqual(collect.note_rules(st, rules_feed("0.31.9", "2026-12-08T00:00:00Z"), NOW), [])
         self.assertIn("13", st["rule_conflicts"])
-        self.assertEqual([r["rule_version"] for r in collect.rules_table(st)], [10, 11, 12])
+        self.assertEqual([r["rule_version"] for r in collect.rules_table(st)], [10, 11, 12, 15])
         # proven again later: the new proof replaces the seed
         collect.note_rules(st, rules_feed("0.31.9", "2026-12-08T00:00:00Z", newest="0.31.9",
-                                          sequence=1796700000), NOW)
+                                          sequence=1796650000), NOW)
         self.assertEqual([(r["rule_version"], r["min"]) for r in collect.rules_table(st)],
-                         [(10, "0.31.1"), (11, "0.31.2"), (12, "0.31.5"), (13, "0.31.9")])
+                         [(10, "0.31.1"), (11, "0.31.2"), (12, "0.31.5"), (13, "0.31.9"), (15, "0.31.7")])
         self.assertTrue(all("reproved" not in r for r in collect.rules_table(st)))
 
     def test_rule_moved_conflicts(self):
@@ -1878,7 +1941,7 @@ class RuleMinimums(unittest.TestCase):
         self.assertEqual(collect.note_rules(st, rules_feed(starts=moved), NOW), [])
         self.assertEqual(set(st["rule_conflicts"]), {"12"})
         self.assertIn("another day", st["rule_conflicts"]["12"]["reason"])
-        self.assertEqual([r["rule_version"] for r in collect.rules_table(st)], [10, 11, 13])
+        self.assertEqual([r["rule_version"] for r in collect.rules_table(st)], [10, 11, 13, 15])
         # a later feed that lists it on 10 Dec but proves nothing for it keeps it out
         collect.note_rules(st, rules_feed(starts=moved, sequence=1796700000), NOW)
         self.assertIn("12", st["rule_conflicts"])
@@ -1918,7 +1981,7 @@ class RuleMinimums(unittest.TestCase):
         st = {}
         collect.note_rules(st, dict(feed, releases=[{"version": "bad"}]))
         self.assertNotIn("with", st["rules"]["14"])
-        self.assertNotIn("with", collect.rules_table(st)[-1])
+        self.assertNotIn("with", rule_row(st, 14))
         self.assertLess(collect._vkey("0.1.0-rc.25"), collect._vkey("0.1.0"))
         self.assertLess(collect._vkey("0.31.9"), collect._vkey("0.31.10"))
 
@@ -1926,7 +1989,7 @@ class RuleMinimums(unittest.TestCase):
         st = {"rules": {"14": {"start_unix": 1796774400, "min": "x y"}, "015": {"start_unix": 1, "min": "0.1.1"},
                         "abc": {}, "16": "nope", "17": {"min": "0.32.0"},
                         "18": {"start_unix": 1796947200, "min": "0.32.0"}}}
-        self.assertEqual([r["rule_version"] for r in collect.rules_table(st)], [10, 11, 12, 13, 18])
+        self.assertEqual([r["rule_version"] for r in collect.rules_table(st)], [10, 11, 12, 13, 15, 18])
         self.assertEqual(collect.rules_table({"rules": "x"}), collect.rules_table({}))
         # a state entry can never replace a seeded rule
         self.assertEqual(collect.rules_table({"rules": {"10": {"start_unix": 1, "min": "9.9.9"}}}),
