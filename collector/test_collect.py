@@ -2673,5 +2673,82 @@ class Identities(unittest.TestCase):
             self.assertTrue(any(r.match(n) for r in sign.WORKER_NAMES))
 
 
+class DetectApi(unittest.TestCase):
+    """10 Dec 2026: with the validator's page open on the network (Settings > Access, ui.lan)
+    it listens on *:P and answers 401 without its login; the log must say so."""
+
+    def run_detect(self, lsof_out, answer, netstat_out=""):
+        import subprocess
+        import urllib.error
+        calls = []
+
+        class R(object):
+            def __init__(self, out):
+                self.stdout = out
+
+        def fake_run(cmd, **kw):
+            if cmd[0].endswith("pgrep"):
+                return R("4242\n" if "-f" in cmd else "")
+            if cmd[0].endswith("lsof"):
+                return R(lsof_out)
+            if cmd[0].endswith("netstat"):
+                return R(netstat_out)
+            return R("")
+
+        def fake_get(api, path, timeout=20):
+            calls.append(api)
+            a = answer(api)
+            if isinstance(a, int):
+                raise urllib.error.HTTPError(api, a, "x", {}, None)
+            return a
+
+        old_run, old_get = subprocess.run, collect.get
+        subprocess.run, collect.get = fake_run, fake_get
+        try:
+            return collect.detect_api(), collect.DETECT_NOTE, calls
+        finally:
+            subprocess.run, collect.get = old_run, old_get
+
+    LAN = "validator 4242 u 18u IPv4 0x1 0t0 TCP *:34004 (LISTEN)\n"
+    LOCAL = "validator 4242 u 18u IPv4 0x1 0t0 TCP 127.0.0.1:34004 (LISTEN)\n"
+    OK = {"release": "0.31.8", "today": {}}
+
+    def test_login_required_is_named(self):
+        api, note, calls = self.run_detect(self.LAN, lambda a: 401)
+        self.assertIsNone(api)
+        self.assertEqual(note, collect.LOGIN_NOTE)
+        self.assertIn("http://127.0.0.1:34004/api/v1", calls)
+        self.assertTrue(all(c.startswith("http://127.0.0.1:") for c in calls))   # loopback only
+
+    def test_netstat_wildcard_listener_is_probed_on_loopback(self):
+        ns = "tcp46 0 0 *.34005 *.* LISTEN 131072 131072 4242 0\n"
+        api, note, calls = self.run_detect("", lambda a: 401, netstat_out=ns)
+        self.assertIsNone(api)
+        self.assertEqual(note, collect.LOGIN_NOTE)
+        self.assertIn("http://127.0.0.1:34005/api/v1", calls)
+        self.assertTrue(all(c.startswith("http://127.0.0.1:") for c in calls))
+
+    def test_loopback_port_probed_before_wildcard(self):
+        both = "v 4242 u 18u IPv4 0x1 0t0 TCP *:40000 (LISTEN)\n" + self.LOCAL
+        _, _, calls = self.run_detect(both, lambda a: 404)
+        self.assertLess(calls.index("http://127.0.0.1:34004/api/v1"), calls.index("http://127.0.0.1:40000/api/v1"))
+
+    def test_other_errors_give_no_note(self):
+        for code in (302, 403, 500):
+            api, note, _ = self.run_detect(self.LAN, lambda a, c=code: c)
+            self.assertIsNone(note)
+
+    def test_loopback_validator_found_and_note_cleared(self):
+        self.run_detect(self.LAN, lambda a: 401)
+        api, note, _ = self.run_detect(self.LOCAL, lambda a: self.OK if ":34004" in a else 404)
+        self.assertEqual(api, "http://127.0.0.1:34004/api/v1")
+        self.assertIsNone(note)
+
+    def test_nothing_answering_gives_no_note(self):
+        api, note, _ = self.run_detect(self.LOCAL, lambda a: 404)
+        self.assertIsNone(api)
+        self.assertIsNone(note)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

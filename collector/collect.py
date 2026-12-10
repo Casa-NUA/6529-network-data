@@ -68,13 +68,30 @@ VALIDATOR_PATTERNS = (
 )
 
 
-def _is_validator(api):
-    """True when `api` answers like a validator node (6529 Desktop can own :6529)."""
+# Why the last detect_api() found nothing, when it knows (one line for the log), else None.
+# A validator with Settings > Access "Open this page from your phone or another computer
+# at home" on (config.toml [ui] lan = true) listens on every interface and answers 401 to
+# anything without its browser login, this machine's own programs included (10 Dec 2026:
+# 3 h without data, logged only as "no validator API found").
+DETECT_NOTE = None
+LOGIN_NOTE = ("the validator asks for a login (its Settings > Access, \"Open this page from your "
+              "phone or another computer at home\", is on): turn it off and restart the validator")
+
+
+def _probe(api):
+    """"ok" when `api` answers like a validator node (6529 Desktop can own :6529), "login"
+    when it answers 401 (the validator's page login, see LOGIN_NOTE), else None."""
     try:
         s = get(api, "status", timeout=5)
-        return isinstance(s, dict) and "release" in s and "today" in s
+        return "ok" if isinstance(s, dict) and "release" in s and "today" in s else None
+    except urllib.error.HTTPError as e:
+        return "login" if e.code == 401 else None
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
-        return False
+        return None
+
+
+def _is_validator(api):
+    return _probe(api) == "ok"
 
 
 def detect_api():
@@ -97,7 +114,7 @@ def detect_api():
     except (OSError, subprocess.SubprocessError):
         pass
     pids = list(dict.fromkeys(pids))
-    ports = []
+    ports, wild = [], []               # loopback listeners first, then *:P (probed on 127.0.0.1)
     for pid in pids:
         try:
             out = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN"],
@@ -106,8 +123,9 @@ def detect_api():
             continue
         for line in out.splitlines():
             for tok in line.split():
-                if tok.startswith("127.0.0.1:") and tok.rsplit(":", 1)[1].isdigit():
-                    ports.append(tok.rsplit(":", 1)[1])
+                # 127.0.0.1:P, or *:P when the page is open on the network (reached on 127.0.0.1)
+                if tok.startswith(("127.0.0.1:", "*:")) and tok.rsplit(":", 1)[1].isdigit():
+                    (ports if tok.startswith("127.") else wild).append(tok.rsplit(":", 1)[1])
     if pids:
         # netstat -anv: "tcp4 0 0 127.0.0.1.34004 *.* LISTEN ... <pid> ..." (no root needed)
         try:
@@ -117,16 +135,25 @@ def detect_api():
             out = ""
         for line in out.splitlines():
             f = line.split()
-            if "LISTEN" in f and len(f) > 4 and f[3].startswith("127.0.0.1.") \
+            if "LISTEN" in f and len(f) > 4 and f[3].startswith(("127.0.0.1.", "*.")) \
                     and any(t == p or t.endswith(":" + p) for t in f[4:] for p in pids):
                 port = f[3].rsplit(".", 1)[1]
                 if port.isdigit():
-                    ports.append(port)
-    for port in dict.fromkeys(ports):
+                    (ports if f[3].startswith("127.") else wild).append(port)
+    global DETECT_NOTE
+    DETECT_NOTE = None
+    login = False
+    for port in dict.fromkeys(ports + wild):
         api = "http://127.0.0.1:%s/api/v1" % port
-        if _is_validator(api):
+        r = _probe(api)
+        if r == "ok":
             return api
-    return DEFAULT_API if _is_validator(DEFAULT_API) else None
+        login = login or r == "login"
+    if _is_validator(DEFAULT_API):
+        return DEFAULT_API
+    if login:
+        DETECT_NOTE = LOGIN_NOTE
+    return None
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A 3xx is a failure: no request is ever sent anywhere a server points to."""
@@ -3155,7 +3182,8 @@ def main():
     a = ap.parse_args()
     a.api = a.api or detect_api()
     if not a.api:
-        print("no validator API found on this machine", file=sys.stderr)
+        print("no validator API found on this machine" + (": " + DETECT_NOTE if DETECT_NOTE else ""),
+              file=sys.stderr)
         return 1
     out = os.path.abspath(a.out)
     state_path = os.path.abspath(a.state or os.path.join(os.path.dirname(out), "collector-state.json"))

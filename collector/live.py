@@ -136,7 +136,7 @@ def http_get(api, path, timeout=20):
         return json.loads(r.read(4 * 1024 * 1024).decode("utf-8"))
 
 
-collect.get = http_get          # detect_api() and _is_validator() use it too, in this process
+collect.get = http_get          # detect_api() and its _probe() use it too, in this process
 
 
 def node(api, path):
@@ -410,7 +410,7 @@ def main():
         time.sleep(random.SystemRandom().uniform(0, JITTER_S))
     api = a.api or find_api()
     if not api:
-        raise Skip("no validator API found")
+        raise Skip("no validator API found" + (": " + collect.DETECT_NOTE if collect.DETECT_NOTE else ""))
     raw = compact(build(api, int(time.time() * 1000), a.validators))
     if a.dry_run:
         _write(a.dry_run, raw)
