@@ -2750,5 +2750,21 @@ class DetectApi(unittest.TestCase):
         self.assertIsNone(note)
 
 
+class TodayWaiting(unittest.TestCase):
+    def test_values(self):
+        st = lambda **c: {"cycles": [dict({"day": 20798, "header": None}, **c), {"day": 20797, "waiting": "WAITING_SOURCE"}]}
+        self.assertEqual(collect.cycle_waiting(st(waiting="WAITING_SOURCE"), 20798), "WAITING_SOURCE")
+        self.assertIsNone(collect.cycle_waiting(st(waiting="SOMETHING_NEW"), 20798))
+        self.assertIsNone(collect.cycle_waiting(st(waiting=None), 20798))
+        self.assertIsNone(collect.cycle_waiting({"cycles": [{"day": 20798, "header": {"x": 1}, "waiting": "WAITING_SOURCE"}]}, 20798))
+        self.assertIsNone(collect.cycle_waiting(st(waiting="WAITING_SOURCE"), 20799))
+        self.assertIsNone(collect.cycle_waiting({}, 20798))
+        self.assertIsNone(collect.cycle_waiting(None, 20798))
+        for bad in (5, True, "x", {"day": 20798}):
+            self.assertIsNone(collect.cycle_waiting({"cycles": bad}, 20798))
+        self.assertEqual(collect.cycle_waiting({"cycles": [{"day": 20798, "header": {}, "waiting": "WAITING_SOURCE"}]}, 20798),
+                         "WAITING_SOURCE")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -469,6 +469,27 @@ NETWORK = {
 }
 
 
+# network.json `today_waiting` (from 11 Dec 2026): what the node's cycle for today waits for,
+# while it has no header yet: WAITING_SOURCE (Ethereum data not read yet), WAITING_FINALITY,
+# WAITING_HISTORY or WAITING_WEIGHTS; null otherwise (started, certified, or anything else).
+# This node's view: at a day's start every node waits for the same things, but WAITING_SOURCE
+# or WAITING_HISTORY can also be this node alone (its Ethereum servers, a sync), so readers
+# combine it with other signs (no certified cycle for today, how long it lasts). null means
+# "not known to be waiting", never "today has started".
+TODAY_WAITING = ("WAITING_SOURCE", "WAITING_FINALITY", "WAITING_HISTORY", "WAITING_WEIGHTS")
+
+
+def cycle_waiting(status, today):
+    cycles = status.get("cycles") if isinstance(status, dict) else None
+    if not isinstance(cycles, list):
+        return None
+    for c in cycles:
+        if isinstance(c, dict) and c.get("day") == today and not c.get("header"):
+            w = c.get("waiting")
+            return w if w in TODAY_WAITING else None
+    return None
+
+
 # network.json `chain_roster` (from 28 Nov 2026): the node's chain/roster, the list the 6529
 # chain uses for awards (fixed at 22:00 UTC for the next day), as five counts:
 #   {"day": int, "accounts": int, "keys": int, "active_keys": int, "active_accounts": int}
@@ -3244,6 +3265,7 @@ def main():
     write_json(os.path.join(cycles_dir, "index.json"), index)
 
     netinfo = status.get("network") or {}
+    today_waiting = cycle_waiting(status, today)
     # No `release`: that is this node's own software version, not a network fact.
     net = clean({
         "rule_version": status.get("rule_version"),
@@ -3289,6 +3311,9 @@ def main():
         old = clean(previous.get(key), INT)
         return now if written else (None if old is _BAD else old)
     net["generated_unix"] = now
+    # Why today's cycle has not started (11 Dec 2026: Ethereum servers not answering, the whole
+    # network waited from 00:00Z): one of TODAY_WAITING, or null. See cycle_waiting.
+    net["today_waiting"] = today_waiting
     net["validators_unix"] = age("validators_unix", bool(vals))
     # Only meaningful for the day it was written for: a new day starts without a file.
     net["cycle_unix"] = age("cycle_unix", wrote_today_cycle) \
