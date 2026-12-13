@@ -1138,7 +1138,7 @@ class Signing(unittest.TestCase):
 
 
 class LateKeys(unittest.TestCase):
-    """next_members[].late: keys announced for a day that has begun, still not validating."""
+    """next_members[].late: registered keys that are not validating and are not simply new."""
     def setUp(self):
         self.out = tempfile.mkdtemp()
 
@@ -1150,79 +1150,130 @@ class LateKeys(unittest.TestCase):
                 "machines": [machine("%08x" % (i + 1)) for i in range(n)]}
 
     def step(self, st, day, accounts, roster):
-        # as main() does: late_keys first, then roll_day keeps the list as last_vals
+        # as main() does: late_keys first, then roll_day keeps the list as last_vals; the
+        # state goes through JSON between runs, as the state file does
         v = vals(day, accounts)
         v["next_members"] = [{"wallet": w, "keys": k, "tdh": 1} for w, k in roster]
         collect.late_keys(st, v)
         collect.roll_day(self.out, st, v)
+        kept = json.loads(json.dumps(st))
+        st.clear()
+        st.update(kept)
         return {e["wallet"]: e.get("late") for e in v["next_members"]}
 
-    def test_new_key_then_late(self):
+    def test_new_key_is_late_only_after_a_whole_day(self):
         st = {}
-        # first run ever: nothing is known, nothing is said
-        self.assertEqual(self.step(st, 20800, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: None})
-        # the same day: still new
-        self.assertEqual(self.step(st, 20800, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: None})
-        # the day it was announced for has begun and it is not validating: late, and it stays
-        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: 1})
-        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: 1})
-        self.assertEqual(self.step(st, 20802, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: 1})
-        # it starts: nothing late any more
-        self.assertEqual(self.step(st, 20803, [self.acct(W1, 1), self.acct(W2, 1)], [(W1, 1), (W2, 1)]),
-                         {W1: None, W2: None})
+        A = [self.acct(W1, 1)]
+        R = [(W1, 1), (W2, 1)]
+        self.assertEqual(self.step(st, 20800, A, R), {W1: None, W2: None})   # nothing known yet
+        self.assertEqual(self.step(st, 20801, A, R), {W1: None, W2: None})   # its first day: may join later today
+        self.assertEqual(self.step(st, 20801, A, R), {W1: None, W2: None})
+        self.assertEqual(self.step(st, 20802, A, R), {W1: None, W2: 1})      # it missed all of 20801
+        self.assertEqual(self.step(st, 20802, A, R), {W1: None, W2: 1})
+        self.assertEqual(self.step(st, 20803, A, R), {W1: None, W2: 1})
+        # it starts during the day: no longer late on that run, and not on the next day
+        both = [self.acct(W1, 1), self.acct(W2, 1)]
+        self.assertEqual(self.step(st, 20803, both, R), {W1: None, W2: None})
+        self.assertEqual(self.step(st, 20804, both, R), {W1: None, W2: None})
 
-    def test_key_that_starts_on_time_is_never_late(self):
+    def test_key_that_joins_hours_into_its_first_day_is_never_late(self):
         st = {}
-        self.step(st, 20800, [self.acct(W1, 1)], [(W1, 2)])
+        self.step(st, 20800, [self.acct(W1, 1)], [(W1, 1)])
+        self.step(st, 20800, [self.acct(W1, 1)], [(W1, 2)])                  # registered today
+        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 2)]), {W1: None})
         self.assertEqual(self.step(st, 20801, [self.acct(W1, 2)], [(W1, 2)]), {W1: None})
+        self.assertEqual(self.step(st, 20802, [self.acct(W1, 2)], [(W1, 2)]), {W1: None})
 
     def test_dropped_account_is_late_at_once(self):
         st = {}
-        self.step(st, 20800, [self.acct(W1, 1), self.acct(W2, 1)], [(W1, 1), (W2, 1)])
-        # W2 left the list (not seen for days) but its key is still registered
-        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: 1})
+        both = [self.acct(W1, 1), self.acct(W2, 2)]
+        R = [(W1, 1), (W2, 2)]
+        self.step(st, 20800, both, R)
+        self.step(st, 20801, both, R)
+        # W2 left the list (not seen for days) but its keys are still registered
+        self.assertEqual(self.step(st, 20802, [self.acct(W1, 1)], R), {W1: None, W2: 2})
+        # one of its machines comes back the same day
+        self.assertEqual(self.step(st, 20802, [self.acct(W1, 1), self.acct(W2, 1)], R), {W1: None, W2: 1})
+        self.assertEqual(self.step(st, 20803, [self.acct(W1, 1), self.acct(W2, 1)], R), {W1: None, W2: 1})
+        # a key withdrawn together with its machine is not "dropped"
+        st = {}
+        self.step(st, 20800, both, R)
+        self.step(st, 20801, both, R)
+        self.assertEqual(self.step(st, 20802, [self.acct(W1, 1), self.acct(W2, 1)], [(W1, 1), (W2, 1)]),
+                         {W1: None, W2: None})
 
     def test_new_key_next_to_a_late_one(self):
         st = {}
-        self.step(st, 20800, [self.acct(W1, 1)], [(W1, 2)])
-        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 2)]), {W1: 1})
-        # a third key is registered today: one late, one new
-        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 3)]), {W1: 1})
-        # tomorrow neither has started: both late
-        self.assertEqual(self.step(st, 20802, [self.acct(W1, 1)], [(W1, 3)]), {W1: 2})
-        # one starts during a later day's list: capped by what still waits
-        self.assertEqual(self.step(st, 20803, [self.acct(W1, 2)], [(W1, 3)]), {W1: 1})
-        # a key is withdrawn: nothing waits
-        self.assertEqual(self.step(st, 20803, [self.acct(W1, 2)], [(W1, 2)]), {W1: None})
+        A = [self.acct(W1, 1)]
+        self.step(st, 20800, A, [(W1, 2)])
+        self.step(st, 20801, A, [(W1, 2)])
+        self.assertEqual(self.step(st, 20802, A, [(W1, 2)]), {W1: 1})
+        self.assertEqual(self.step(st, 20802, A, [(W1, 3)]), {W1: 1})        # a third key today: one late, one new
+        self.assertEqual(self.step(st, 20803, A, [(W1, 3)]), {W1: 1})        # the new one's first day
+        self.assertEqual(self.step(st, 20804, A, [(W1, 3)]), {W1: 2})        # it missed all of 20803
+        self.assertEqual(self.step(st, 20804, [self.acct(W1, 2)], [(W1, 3)]), {W1: 1})
+        self.assertEqual(self.step(st, 20804, [self.acct(W1, 2)], [(W1, 2)]), {W1: None})   # withdrawn
 
-    def test_skipped_days_and_case(self):
+    def test_an_odd_list_during_the_day_does_not_wipe_it(self):
         st = {}
-        self.step(st, 20800, [self.acct(W1, 1)], [(W1, 1), (W2.upper().replace("0X", "0x"), 2)])
-        # no run for two days; the wallet's case differs between the two lists
-        self.assertEqual(self.step(st, 20803, [self.acct(W1, 1)], [(W1, 1), (W2, 2)]), {W1: None, W2: 2})
+        A, R = [self.acct(W1, 1)], [(W1, 1), (W2, 1)]
+        self.step(st, 20800, A, R)
+        self.step(st, 20801, A, R)
+        self.assertEqual(self.step(st, 20802, A, R), {W1: None, W2: 1})
+        self.assertEqual(self.step(st, 20802, A, []), {})                    # one run with an empty list
+        self.assertEqual(self.step(st, 20802, A, R), {W1: None, W2: 1})
 
-    def test_node_went_back_a_day_and_odd_state(self):
+    def test_case_duplicates_and_more_machines_than_keys(self):
         st = {}
-        self.step(st, 20801, [self.acct(W1, 1)], [(W2, 1)])
-        self.assertEqual(self.step(st, 20800, [self.acct(W1, 1)], [(W2, 1)]), {W2: None})
-        for odd in ({"last_vals": 7}, {"last_vals": {"cycle_day": "x", "next_members": []}},
-                    {"last_vals": {"cycle_day": 20799, "next_members": [7, {"wallet": 1}, {"wallet": W2, "keys": "2"},
-                                                                        {"wallet": W2, "keys": True}]}},
-                    {"last_vals": {"cycle_day": 20799, "next_members": {"a": 1}}}):
-            self.assertEqual(self.step(dict(odd), 20800, [self.acct(W1, 1)], [(W2, 1)]), {W2: None})
-        # a stale `late` in the input never survives, and an odd previous `late` counts as none
-        v = vals(20800, [self.acct(W1, 1)])
-        v["next_members"] = [{"wallet": W2, "keys": 1, "tdh": 1, "late": 9}]
-        collect.late_keys({"last_vals": {"cycle_day": 20800,
-                                         "next_members": [{"wallet": W2, "keys": 1, "late": "1"}]}}, v)
+        up = W2.upper().replace("0X", "0x")
+        A = [self.acct(W1.upper().replace("0X", "0x"), 1), self.acct(W1, 1)]  # the same wallet twice: 2 machines
+        R = [(W1, 3), (up, 1), (W2, 4)]                                       # W2 twice: the first entry counts
+        self.step(st, 20800, A, R)
+        self.step(st, 20801, A, R)
+        v = vals(20802, A)
+        v["next_members"] = [{"wallet": w, "keys": k, "tdh": 1} for w, k in R]
+        collect.late_keys(st, v)
+        self.assertEqual([e.get("late") for e in v["next_members"]], [1, 1, None])
+        # more machines than registered keys: nothing waits
+        st = {}
+        for d in (20800, 20801, 20802):
+            got = self.step(st, d, [self.acct(W1, 3)], [(W1, 1)])
+        self.assertEqual(got, {W1: None})
+
+    def test_skipped_days_lost_state_and_node_going_back(self):
+        A, R = [self.acct(W1, 1)], [(W1, 1), (W2, 1)]
+        st = {}
+        self.step(st, 20800, A, R)
+        self.step(st, 20801, A, R)
+        self.assertEqual(self.step(st, 20802, A, R), {W1: None, W2: 1})
+        # the node goes back a day: nothing said, nothing forgotten
+        self.assertEqual(self.step(st, 20801, A, R), {W1: None, W2: None})
+        self.assertEqual(self.step(st, 20802, A, R), {W1: None, W2: 1})
+        # days with no run: what was late and still waits is late
+        self.assertEqual(self.step(st, 20806, A, R), {W1: None, W2: 1})
+        # the base is lost: two days to know again
+        del st["late_base"]
+        self.assertEqual(self.step(st, 20806, A, R), {W1: None, W2: None})
+        self.assertEqual(self.step(st, 20807, A, R), {W1: None, W2: None})
+        self.assertEqual(self.step(st, 20808, A, R), {W1: None, W2: 1})
+
+    def test_odd_state_and_stale_input(self):
+        A, R = [self.acct(W1, 1)], [(W2, 1)]
+        for odd in ({"late_base": 7}, {"late_base": {"day": "x"}}, {"late_base": {"day": 20800, "late": 7, "due": [1]}},
+                    {"late_base": {"day": 20800, "late": {W2: "1", 3: 1, W1: True, "x": -1}}},
+                    {"last_vals": 7}, {"last_vals": {"cycle_day": 20799, "next_members": {"a": 1}, "accounts": 3}},
+                    {"late_base": {"day": 20799, "due": {W2: "1"}},
+                     "last_vals": {"cycle_day": 20799, "accounts": [7, {"wallet": 1}],
+                                   "next_members": [7, {"wallet": 1}, {"wallet": W2, "keys": "2"}, {"wallet": W2, "keys": True}]}}):
+            v = vals(20800, A)
+            v["next_members"] = [{"wallet": W2, "keys": 1, "tdh": 1, "late": 9}, 7, {"wallet": 3}]
+            collect.late_keys(json.loads(json.dumps(odd)), v)
+            self.assertNotIn("late", v["next_members"][0], odd)
+        v = vals(20800, A)
+        v["cycle_day"] = None
+        v["next_members"] = [{"wallet": W2, "keys": 1, "late": 9}]
+        collect.late_keys({}, v)
         self.assertNotIn("late", v["next_members"][0])
-
-    def test_previous_late_is_capped_on_the_same_day(self):
-        prev = {"cycle_day": 20800, "next_members": [{"wallet": W2, "keys": 3, "late": 3}]}
-        v = vals(20800, [self.acct(W2, 2)])
-        v["next_members"] = [{"wallet": W2, "keys": 3, "tdh": 1}]
-        collect.late_keys({"last_vals": prev}, v)
-        self.assertEqual(v["next_members"][0]["late"], 1)
 
 
 class BlocksNode(object):

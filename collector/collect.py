@@ -364,8 +364,8 @@ def clean_validators(network):
     """Who validates: accounts and machines as the network broadcasts them.
 
     Drops the `own` flag (it would single out this node), links, and the key ids
-    of current members. `next_members` keeps, per wallet, the NUMBER of keys the
-    network announces for tomorrow's roster. Location is only what each operator
+    of current members. `next_members` keeps, per wallet, the NUMBER of keys
+    registered for tomorrow (not all of them start: see late_keys). Location is only what each operator
     chose to publish in its daily report, reduced to continent and country.
     """
     members = network.get("members")
@@ -870,8 +870,8 @@ def chain_blockdays(api, roster_wallets, now, state, have_file, day_hint=None):
 # directory is published). It holds: the handle cache, the last validator list seen for
 # the current day (to write that day's file when the day changes), and the awards days
 # that are settled and final (they no longer change); also each settled day's award
-# total ("award_totals", for distributed_total) and each account's signed-day counters
-# ("sign_counts"). Losing it costs only a few runs for most of it; those two then fall
+# total ("award_totals", for distributed_total), each account's signed-day counters
+# ("sign_counts") and the day's late registered keys ("late_base"). Losing it costs only a few runs for most of it; those two then fall
 # back to lower bounds (or null), see their sections.
 STATE_VERSION = 1
 
@@ -1199,22 +1199,55 @@ def account_signing(state, vals):
 
 
 # ---- history.json (one row per day, oldest first, today last) ----------------------
-# ---- Keys announced for a day that has begun, and still not validating -------------
+# ---- Registered keys that are not validating ----------------------------------------
 # `next_members` is every key REGISTERED for tomorrow, not tomorrow's list: a key the
 # network is not seeing (a validator that is closed, too old or out of sync) stays in it
 # day after day and never starts. A reader that says "starts tomorrow" for each of them
 # is wrong for those (17 of the 22 waiting wallets on day 20800). So each entry gets
-# `late`: how many of its keys were ALREADY announced on an earlier day and are still
-# not among the account's machines today. Left out when there are none.
+# `late`: how many of its keys are registered, are not among the account's machines
+# today, and are NOT simply new. Left out when there are none.
 #
-# It needs no figure the node does not give: only the previous run's list (state
-# "last_vals", the same one the day files use).
-#   - same day as the previous run: no key can become late during a day, so it is the
-#     previous `late`, capped by what is still waiting;
-#   - the day changed: every key the previous list announced was announced for a day
-#     that has now begun, so the ones still waiting are late;
-#   - no previous list, or the node went back a day: nothing is said (a key reads as
-#     new for at most one day).
+# A key is late on day T when either
+#   - it was due on day T-1 (registered before T-1 began) and was still not a machine at
+#     the last run of T-1: it missed one whole day. A new key often joins `machines` only
+#     when the network first sees it, hours into its first day (27% of them, Nov-Dec
+#     2026), so "not there at 00:05" is not late; or
+#   - it WAS a machine at the last run of T-1 and is gone at the first run of T: the
+#     network dropped it (not seen for days) while it stays registered.
+# The figure is fixed at the first run of the day and kept in the state ("late_base":
+# the day, each wallet's keys registered before the day began, each wallet's late keys),
+# so one odd list during the day cannot wipe it; every run publishes it capped by what
+# still waits, so a key that starts stops being late on the next run.
+#
+# It is a count: it cannot tell WHICH key (a late key withdrawn and another registered
+# on the same day keep the count). With no state, after the node went back a day, or on
+# the first two days after this started, nothing is said and a key reads as new.
+LATE_MOST = 5000
+
+
+def _roster_keys(vals):
+    out = {}
+    for e in vals.get("next_members") if isinstance(vals.get("next_members"), list) else []:
+        if isinstance(e, dict) and isinstance(e.get("wallet"), str) and _req_int(e.get("keys")):
+            out.setdefault(e["wallet"].lower(), e["keys"])
+    return out
+
+
+def _machine_counts(vals):
+    out = {}
+    for a in vals.get("accounts") if isinstance(vals.get("accounts"), list) else []:
+        if isinstance(a, dict) and isinstance(a.get("wallet"), str):
+            w = a["wallet"].lower()
+            out[w] = out.get(w, 0) + len(_machines(a))
+    return out
+
+
+def _late_map(v):
+    if not isinstance(v, dict) or len(v) > LATE_MOST:
+        return {}
+    return {w: n for w, n in v.items() if isinstance(w, str) and _req_int(n) and n > 0}
+
+
 def late_keys(state, vals):
     """Set `late` on the `next_members` entries that have such keys (see above)."""
     roster = vals.get("next_members")
@@ -1224,35 +1257,45 @@ def late_keys(state, vals):
         if isinstance(e, dict):
             e.pop("late", None)
     today = vals.get("cycle_day")
-    prev = state.get("last_vals")
-    if not _req_int(today) or not isinstance(prev, dict) or not _req_int(prev.get("cycle_day")) \
-            or prev["cycle_day"] > today or not isinstance(prev.get("next_members"), list):
+    if not _req_int(today):
         return
-    same_day = prev["cycle_day"] == today
-    before = {}
-    for e in prev["next_members"]:
-        if isinstance(e, dict) and isinstance(e.get("wallet"), str) and _req_int(e.get("keys")):
-            before.setdefault(e["wallet"].lower(), e)
-    have = {}
-    for a in vals.get("accounts") or []:
-        if isinstance(a, dict) and isinstance(a.get("wallet"), str):
-            have[a["wallet"].lower()] = len(_machines(a))
+    base = state.get("late_base")
+    if not isinstance(base, dict) or not _req_int(base.get("day")):
+        base = None
+    if base is not None and base["day"] > today:
+        return                         # the node went back a day: kept, not used
+    have = _machine_counts(vals)
+    if base is None or base["day"] < today:
+        prev = state.get("last_vals")
+        if not isinstance(prev, dict) or not _req_int(prev.get("cycle_day")) or prev["cycle_day"] >= today:
+            # nothing known about the days before: start counting from today
+            due, late = ({}, {})
+        else:
+            due = _roster_keys(prev)   # every key registered before today began
+            late = {}
+            if base is not None and base["day"] == prev["cycle_day"]:
+                was_due, before = _late_map(base.get("due")), _machine_counts(prev)
+                now_keys = _roster_keys(vals)
+                for w, k in due.items():
+                    missed = max(0, min(was_due.get(w, 0), k) - before.get(w, 0))
+                    dropped = max(0, min(before.get(w, 0), k, now_keys.get(w, 0)) - have.get(w, 0))
+                    if missed + dropped > 0:
+                        late[w] = missed + dropped
+        base = {"day": today, "due": dict(list(due.items())[:LATE_MOST]),
+                "late": dict(list(late.items())[:LATE_MOST])}
+        state["late_base"] = base
+    late = _late_map(base.get("late"))
     seen = set()
     for e in roster:
         if not isinstance(e, dict) or not isinstance(e.get("wallet"), str) or not _req_int(e.get("keys")):
             continue
         w = e["wallet"].lower()
-        p = before.get(w)
-        if p is None or w in seen:
+        if w in seen:
             continue
         seen.add(w)
-        waiting = max(0, e["keys"] - have.get(w, 0))
-        if same_day:
-            late = min(p["late"] if _req_int(p.get("late")) else 0, waiting)
-        else:
-            late = min(max(0, p["keys"] - have.get(w, 0)), waiting)
-        if late > 0:
-            e["late"] = late
+        n = min(late.get(w, 0), max(0, e["keys"] - have.get(w, 0)))
+        if n > 0:
+            e["late"] = n
 
 
 def history_row(rec):
