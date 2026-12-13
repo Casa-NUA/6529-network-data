@@ -1137,6 +1137,94 @@ class Signing(unittest.TestCase):
         self.assertEqual(set(st["sign_counts"]), {W1})
 
 
+class LateKeys(unittest.TestCase):
+    """next_members[].late: keys announced for a day that has begun, still not validating."""
+    def setUp(self):
+        self.out = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.out)
+
+    def acct(self, wallet, n):
+        return {"wallet": wallet, "tdh": 1, "weight": 1,
+                "machines": [machine("%08x" % (i + 1)) for i in range(n)]}
+
+    def step(self, st, day, accounts, roster):
+        # as main() does: late_keys first, then roll_day keeps the list as last_vals
+        v = vals(day, accounts)
+        v["next_members"] = [{"wallet": w, "keys": k, "tdh": 1} for w, k in roster]
+        collect.late_keys(st, v)
+        collect.roll_day(self.out, st, v)
+        return {e["wallet"]: e.get("late") for e in v["next_members"]}
+
+    def test_new_key_then_late(self):
+        st = {}
+        # first run ever: nothing is known, nothing is said
+        self.assertEqual(self.step(st, 20800, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: None})
+        # the same day: still new
+        self.assertEqual(self.step(st, 20800, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: None})
+        # the day it was announced for has begun and it is not validating: late, and it stays
+        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: 1})
+        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: 1})
+        self.assertEqual(self.step(st, 20802, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: 1})
+        # it starts: nothing late any more
+        self.assertEqual(self.step(st, 20803, [self.acct(W1, 1), self.acct(W2, 1)], [(W1, 1), (W2, 1)]),
+                         {W1: None, W2: None})
+
+    def test_key_that_starts_on_time_is_never_late(self):
+        st = {}
+        self.step(st, 20800, [self.acct(W1, 1)], [(W1, 2)])
+        self.assertEqual(self.step(st, 20801, [self.acct(W1, 2)], [(W1, 2)]), {W1: None})
+
+    def test_dropped_account_is_late_at_once(self):
+        st = {}
+        self.step(st, 20800, [self.acct(W1, 1), self.acct(W2, 1)], [(W1, 1), (W2, 1)])
+        # W2 left the list (not seen for days) but its key is still registered
+        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: 1})
+
+    def test_new_key_next_to_a_late_one(self):
+        st = {}
+        self.step(st, 20800, [self.acct(W1, 1)], [(W1, 2)])
+        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 2)]), {W1: 1})
+        # a third key is registered today: one late, one new
+        self.assertEqual(self.step(st, 20801, [self.acct(W1, 1)], [(W1, 3)]), {W1: 1})
+        # tomorrow neither has started: both late
+        self.assertEqual(self.step(st, 20802, [self.acct(W1, 1)], [(W1, 3)]), {W1: 2})
+        # one starts during a later day's list: capped by what still waits
+        self.assertEqual(self.step(st, 20803, [self.acct(W1, 2)], [(W1, 3)]), {W1: 1})
+        # a key is withdrawn: nothing waits
+        self.assertEqual(self.step(st, 20803, [self.acct(W1, 2)], [(W1, 2)]), {W1: None})
+
+    def test_skipped_days_and_case(self):
+        st = {}
+        self.step(st, 20800, [self.acct(W1, 1)], [(W1, 1), (W2.upper().replace("0X", "0x"), 2)])
+        # no run for two days; the wallet's case differs between the two lists
+        self.assertEqual(self.step(st, 20803, [self.acct(W1, 1)], [(W1, 1), (W2, 2)]), {W1: None, W2: 2})
+
+    def test_node_went_back_a_day_and_odd_state(self):
+        st = {}
+        self.step(st, 20801, [self.acct(W1, 1)], [(W2, 1)])
+        self.assertEqual(self.step(st, 20800, [self.acct(W1, 1)], [(W2, 1)]), {W2: None})
+        for odd in ({"last_vals": 7}, {"last_vals": {"cycle_day": "x", "next_members": []}},
+                    {"last_vals": {"cycle_day": 20799, "next_members": [7, {"wallet": 1}, {"wallet": W2, "keys": "2"},
+                                                                        {"wallet": W2, "keys": True}]}},
+                    {"last_vals": {"cycle_day": 20799, "next_members": {"a": 1}}}):
+            self.assertEqual(self.step(dict(odd), 20800, [self.acct(W1, 1)], [(W2, 1)]), {W2: None})
+        # a stale `late` in the input never survives, and an odd previous `late` counts as none
+        v = vals(20800, [self.acct(W1, 1)])
+        v["next_members"] = [{"wallet": W2, "keys": 1, "tdh": 1, "late": 9}]
+        collect.late_keys({"last_vals": {"cycle_day": 20800,
+                                         "next_members": [{"wallet": W2, "keys": 1, "late": "1"}]}}, v)
+        self.assertNotIn("late", v["next_members"][0])
+
+    def test_previous_late_is_capped_on_the_same_day(self):
+        prev = {"cycle_day": 20800, "next_members": [{"wallet": W2, "keys": 3, "late": 3}]}
+        v = vals(20800, [self.acct(W2, 2)])
+        v["next_members"] = [{"wallet": W2, "keys": 3, "tdh": 1}]
+        collect.late_keys({"last_vals": prev}, v)
+        self.assertEqual(v["next_members"][0]["late"], 1)
+
+
 class BlocksNode(object):
     """Answers awards/network/day/{d}/blocks like the node: rows with slot > after_slot,
     oldest first, `limit` per page, from one list of blocks."""

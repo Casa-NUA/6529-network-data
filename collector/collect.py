@@ -1199,6 +1199,62 @@ def account_signing(state, vals):
 
 
 # ---- history.json (one row per day, oldest first, today last) ----------------------
+# ---- Keys announced for a day that has begun, and still not validating -------------
+# `next_members` is every key REGISTERED for tomorrow, not tomorrow's list: a key the
+# network is not seeing (a validator that is closed, too old or out of sync) stays in it
+# day after day and never starts. A reader that says "starts tomorrow" for each of them
+# is wrong for those (17 of the 22 waiting wallets on day 20800). So each entry gets
+# `late`: how many of its keys were ALREADY announced on an earlier day and are still
+# not among the account's machines today. Left out when there are none.
+#
+# It needs no figure the node does not give: only the previous run's list (state
+# "last_vals", the same one the day files use).
+#   - same day as the previous run: no key can become late during a day, so it is the
+#     previous `late`, capped by what is still waiting;
+#   - the day changed: every key the previous list announced was announced for a day
+#     that has now begun, so the ones still waiting are late;
+#   - no previous list, or the node went back a day: nothing is said (a key reads as
+#     new for at most one day).
+def late_keys(state, vals):
+    """Set `late` on the `next_members` entries that have such keys (see above)."""
+    roster = vals.get("next_members")
+    if not isinstance(roster, list):
+        return
+    for e in roster:
+        if isinstance(e, dict):
+            e.pop("late", None)
+    today = vals.get("cycle_day")
+    prev = state.get("last_vals")
+    if not _req_int(today) or not isinstance(prev, dict) or not _req_int(prev.get("cycle_day")) \
+            or prev["cycle_day"] > today or not isinstance(prev.get("next_members"), list):
+        return
+    same_day = prev["cycle_day"] == today
+    before = {}
+    for e in prev["next_members"]:
+        if isinstance(e, dict) and isinstance(e.get("wallet"), str) and _req_int(e.get("keys")):
+            before.setdefault(e["wallet"].lower(), e)
+    have = {}
+    for a in vals.get("accounts") or []:
+        if isinstance(a, dict) and isinstance(a.get("wallet"), str):
+            have[a["wallet"].lower()] = len(_machines(a))
+    seen = set()
+    for e in roster:
+        if not isinstance(e, dict) or not isinstance(e.get("wallet"), str) or not _req_int(e.get("keys")):
+            continue
+        w = e["wallet"].lower()
+        p = before.get(w)
+        if p is None or w in seen:
+            continue
+        seen.add(w)
+        waiting = max(0, e["keys"] - have.get(w, 0))
+        if same_day:
+            late = min(p["late"] if _req_int(p.get("late")) else 0, waiting)
+        else:
+            late = min(max(0, p["keys"] - have.get(w, 0)), waiting)
+        if late > 0:
+            e["late"] = late
+
+
 def history_row(rec):
     machines = [m for a in rec["accounts"] for m in a.get("machines") or []]
     continents, software = {}, {}
@@ -3297,6 +3353,13 @@ def main():
             print("signed_days/streak not computed: %s" % type(e).__name__, file=sys.stderr)
             for x in vals["accounts"]:
                 x["signed_days"] = x["streak"] = None
+        try:
+            late_keys(state, vals)     # before roll_day too, for the same reason
+        except Exception as e:         # never let this figure stop the run
+            print("late keys not computed: %s" % type(e).__name__, file=sys.stderr)
+            for x in vals.get("next_members") or []:
+                if isinstance(x, dict):
+                    x.pop("late", None)
         write_json(os.path.join(out, "validators.json"), vals)
     previous = {}
     try:
