@@ -871,8 +871,9 @@ def chain_blockdays(api, roster_wallets, now, state, have_file, day_hint=None):
 # the current day (to write that day's file when the day changes), and the awards days
 # that are settled and final (they no longer change); also each settled day's award
 # total ("award_totals", for distributed_total), each account's signed-day counters
-# ("sign_counts") and the day's late registered keys ("late_base"). Losing it costs only a few runs for most of it; those two then fall
-# back to lower bounds (or null), see their sections.
+# ("sign_counts") and the day's late registered keys ("late_base"). Losing it costs only
+# a few runs for most of it; the totals and counters then fall back to lower bounds (or
+# null) and the late keys say nothing for a day or two, see their sections.
 STATE_VERSION = 1
 
 
@@ -1212,17 +1213,36 @@ def account_signing(state, vals):
 #     the last run of T-1: it missed one whole day. A new key often joins `machines` only
 #     when the network first sees it, hours into its first day (27% of them, Nov-Dec
 #     2026), so "not there at 00:05" is not late; or
-#   - it WAS a machine at the last run of T-1 and is gone at the first run of T: the
-#     network dropped it (not seen for days) while it stays registered.
+#   - it WAS a machine at the last run of T-1, had NOT signed T-1, and is gone at the
+#     first run of T: the network dropped it (not seen for days) while it stays
+#     registered. A machine that signed T-1 and is missing at 00:05 is the list being
+#     rebuilt (seen 3 times in a month, back within half an hour), or a key replaced by
+#     a new one: never called late. Nor is anything when over a tenth of the accounts
+#     would be hit at once: that is the list, not the validators.
 # The figure is fixed at the first run of the day and kept in the state ("late_base":
 # the day, each wallet's keys registered before the day began, each wallet's late keys),
 # so one odd list during the day cannot wipe it; every run publishes it capped by what
-# still waits, so a key that starts stops being late on the next run.
+# still waits, so a key that starts stops being late on the next run (and is late again
+# if it leaves again the same day).
 #
 # It is a count: it cannot tell WHICH key (a late key withdrawn and another registered
-# on the same day keep the count). With no state, after the node went back a day, or on
-# the first two days after this started, nothing is said and a key reads as new.
+# on the same day keep the count). With no state, or after the node went back a day,
+# nothing is said and a key reads as new: a dropped key is known from the second day,
+# a key that never started from the third.
 LATE_MOST = 5000
+
+
+def _idle_counts(vals):
+    """Per wallet, the machines that had not signed the list's own day."""
+    day, out = vals.get("cycle_day"), {}
+    for a in vals.get("accounts") if isinstance(vals.get("accounts"), list) else []:
+        if isinstance(a, dict) and isinstance(a.get("wallet"), str):
+            n = sum(1 for m in _machines(a)
+                    if m.get("today") != "SIGNED" and m.get("last_signed_day") != day)
+            if n:
+                w = a["wallet"].lower()
+                out[w] = out.get(w, 0) + n
+    return out
 
 
 def _roster_keys(vals):
@@ -1275,12 +1295,18 @@ def late_keys(state, vals):
             late = {}
             if base is not None and base["day"] == prev["cycle_day"]:
                 was_due, before = _late_map(base.get("due")), _machine_counts(prev)
-                now_keys = _roster_keys(vals)
+                idle, now_keys = _idle_counts(prev), _roster_keys(vals)
+                dropped = {}
+                for w, k in due.items():
+                    gone = max(0, min(before.get(w, 0), k, now_keys.get(w, 0)) - have.get(w, 0))
+                    if min(gone, idle.get(w, 0)) > 0:
+                        dropped[w] = min(gone, idle[w])
+                if len(dropped) > max(10, len(before) // 10):
+                    dropped = {}       # the list itself is short: nobody is called late for it
                 for w, k in due.items():
                     missed = max(0, min(was_due.get(w, 0), k) - before.get(w, 0))
-                    dropped = max(0, min(before.get(w, 0), k, now_keys.get(w, 0)) - have.get(w, 0))
-                    if missed + dropped > 0:
-                        late[w] = missed + dropped
+                    if missed + dropped.get(w, 0) > 0:
+                        late[w] = missed + dropped.get(w, 0)
         base = {"day": today, "due": dict(list(due.items())[:LATE_MOST]),
                 "late": dict(list(late.items())[:LATE_MOST])}
         state["late_base"] = base

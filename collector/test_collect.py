@@ -1145,9 +1145,10 @@ class LateKeys(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.out)
 
-    def acct(self, wallet, n):
+    def acct(self, wallet, n, today="NOT_YET"):
+        # machines that have not signed their day, unless said otherwise
         return {"wallet": wallet, "tdh": 1, "weight": 1,
-                "machines": [machine("%08x" % (i + 1)) for i in range(n)]}
+                "machines": [machine("%08x" % (i + 1), today=today) for i in range(n)]}
 
     def step(self, st, day, accounts, roster):
         # as main() does: late_keys first, then roll_day keeps the list as last_vals; the
@@ -1201,6 +1202,48 @@ class LateKeys(unittest.TestCase):
         self.step(st, 20801, both, R)
         self.assertEqual(self.step(st, 20802, [self.acct(W1, 1), self.acct(W2, 1)], [(W1, 1), (W2, 1)]),
                          {W1: None, W2: None})
+
+    def test_a_machine_that_signed_yesterday_is_never_dropped(self):
+        # the list being rebuilt at the day's first run, with and without a spare key
+        for keys in (1, 2):
+            st = {}
+            A, R = [self.acct(W1, 1), self.acct(W2, 1, "SIGNED")], [(W1, 1), (W2, keys)]
+            self.step(st, 20800, A, R)
+            self.step(st, 20801, A, R)
+            got = self.step(st, 20802, [self.acct(W1, 1)], R)
+            self.assertEqual(got, {W1: None, W2: 1 if keys == 2 else None})   # only the spare key, late since 20801
+            self.assertEqual(self.step(st, 20802, A, R), {W1: None, W2: 1 if keys == 2 else None})
+        # signed by last_signed_day alone
+        st = {}
+        signed = self.acct(W2, 1)
+        signed["machines"][0]["last_signed_day"] = 20801
+        self.step(st, 20800, [self.acct(W1, 1), self.acct(W2, 1)], [(W1, 1), (W2, 1)])
+        self.step(st, 20801, [self.acct(W1, 1), signed], [(W1, 1), (W2, 1)])
+        self.assertEqual(self.step(st, 20802, [self.acct(W1, 1)], [(W1, 1), (W2, 1)]), {W1: None, W2: None})
+        # a key replaced by a new one on the same day: the new one is on its first day
+        st = {}
+        A, R = [self.acct(W1, 1, "SIGNED")], [(W1, 1)]
+        self.step(st, 20800, A, R)
+        self.step(st, 20801, A, R)
+        self.assertEqual(self.step(st, 20802, [self.acct(W2, 1)], R), {W1: None})
+
+    def test_many_gone_at_once_is_the_list_not_the_validators(self):
+        ws = ["0x%040x" % i for i in range(1, 31)]
+        st = {}
+        A, R = [self.acct(w, 1) for w in ws], [(w, 1) for w in ws]
+        self.step(st, 20800, A, R)
+        self.step(st, 20801, A, R)
+        self.assertEqual(set(self.step(st, 20802, A[:15], R).values()), {None})
+        st = {}
+        self.step(st, 20800, A, R)
+        self.step(st, 20801, A, R)
+        got = self.step(st, 20802, A[:25], R)
+        self.assertEqual([got[w] for w in ws], [None] * 25 + [1] * 5)
+
+    def test_main_fallback_clears_late(self):
+        src = open(collect.__file__).read()
+        self.assertIn("late_keys(state, vals)", src)
+        self.assertLess(src.index("late_keys(state, vals)     # before roll_day"), src.index("wrote_day = roll_day(out, state, vals)"))
 
     def test_new_key_next_to_a_late_one(self):
         st = {}
