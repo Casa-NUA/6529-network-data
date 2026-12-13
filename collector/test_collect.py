@@ -1239,6 +1239,12 @@ class LateKeys(unittest.TestCase):
         self.step(st, 20801, A, R)
         got = self.step(st, 20802, A[:25], R)
         self.assertEqual([got[w] for w in ws], [None] * 25 + [1] * 5)
+        # counted before asking who had signed: 5 idle wallets gone among 15 missing is still the list
+        st = {}
+        B = [self.acct(w, 1, "SIGNED") for w in ws[:25]] + [self.acct(w, 1) for w in ws[25:]]
+        self.step(st, 20800, B, R)
+        self.step(st, 20801, B, R)
+        self.assertEqual(set(self.step(st, 20802, B[:15], R).values()), {None})
 
     def test_main_fallback_clears_late(self):
         src = open(collect.__file__).read()

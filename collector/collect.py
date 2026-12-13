@@ -1296,12 +1296,13 @@ def late_keys(state, vals):
             if base is not None and base["day"] == prev["cycle_day"]:
                 was_due, before = _late_map(base.get("due")), _machine_counts(prev)
                 idle, now_keys = _idle_counts(prev), _roster_keys(vals)
-                dropped = {}
+                dropped, short = {}, 0
                 for w, k in due.items():
                     gone = max(0, min(before.get(w, 0), k, now_keys.get(w, 0)) - have.get(w, 0))
+                    short += 1 if gone > 0 else 0      # whether or not it had signed
                     if min(gone, idle.get(w, 0)) > 0:
                         dropped[w] = min(gone, idle[w])
-                if len(dropped) > max(10, len(before) // 10):
+                if short > max(10, len(before) // 10):
                     dropped = {}       # the list itself is short: nobody is called late for it
                 for w, k in due.items():
                     missed = max(0, min(was_due.get(w, 0), k) - before.get(w, 0))
