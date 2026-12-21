@@ -648,7 +648,11 @@ def _chain_figures(api, now, no):
             root, height, hslot, htime = head["root"], head["height"], head["slot"], head["time"]
             final_height = (chain.get("finalized") or {}).get("height")
             start, slot_ms = chain["start_time"], chain["slot_ms"]
-            own, today_own, as_of = me["wallet"].lower(), awards["today"], awards["as_of"]["height"]
+            # The account the awards figures are for (awards.account). Since 14 Dec 2026 this
+            # node runs several accounts and chain/me's wallet is only one of them, so the
+            # self-check compared another account's blocks and failed every run.
+            own = (awards.get("account") or me["wallet"]).lower()
+            today_own, as_of = awards["today"], awards["as_of"]["height"]
             own_days = {d["day"]: d["blocks"] for d in settled["days"]}
         except (KeyError, TypeError, AttributeError):
             return no("the node's chain figures have an unexpected shape")
