@@ -2682,8 +2682,15 @@ def rules_table(state):
 #  - cutoff / tdh: today's cycle header (cutoff_number, total_tdh) against api.6529.io's TDH
 #    history row for the same UTC date (`block`, `total_boosted_tdh`): 6529's TDH run that the
 #    validators' cycle is built on. One small request (CROSSCHECK_URL), at most
-#    CROSSCHECK_TRIES per cycle day and CROSSCHECK_RETRY_S apart, and none once the day has an
-#    answer; remembered in the collector's state.
+#    CROSSCHECK_TRIES per cycle day and CROSSCHECK_RETRY_S apart, and none once both agree;
+#    remembered in the collector's state. While either "differs", it is asked again every
+#    CROSSCHECK_RETRY_S, up to CROSSCHECK_RECHECKS reads that day, so a figure 6529 corrects
+#    later clears the notice; a failed re-read keeps the last answer. The TDH total counts as
+#    agreeing within TDH_TOLERANCE (1 in 10,000): on 21 Dec 2026 the validators' cycle (3
+#    implementations agreed) and 6529's daily total differed by 37,777 of 2.27 billion
+#    (0.0017%, 11214 vs 11216 wallets), which showed a "may be wrong" notice to every user
+#    for a difference no account figure in the app can show (Hugo, 21 Dec 2026). The cutoff
+#    block stays exact.
 #  - checkpoint: every checkpoint in 6529's signed feed (our verified releases.json),
 #    "day:cutoff_number:history_root:history_count:cycle_root:roster_root", against our
 #    cycles/<day>.json. Local, every run.
@@ -2691,6 +2698,8 @@ def rules_table(state):
 # has nothing for that day yet (or our side is missing): a failed read is never "differs".
 CROSSCHECK_URL = "https://api.6529.io/api/tdh_global_history?page_size=3"
 CROSSCHECK_TRIES = 3
+CROSSCHECK_RECHECKS = 24
+TDH_TOLERANCE = 10000            # agree when |ours - theirs| <= theirs / TDH_TOLERANCE
 CROSSCHECK_RETRY_S = 3600
 CROSSCHECK_MAX = 64 * 1024
 VERDICT = RE(r"^(ok|differs|unknown)$")
@@ -2718,7 +2727,13 @@ def compare_tdh(header, rows, day):
     if not isinstance(header, dict) or row is None:
         return "unknown", "unknown"
     return (_verdict(header.get("cutoff_number"), row.get("block")),
-            _verdict(header.get("total_tdh"), row.get("total_boosted_tdh")))
+            _tdh_verdict(header.get("total_tdh"), row.get("total_boosted_tdh")))
+
+
+def _tdh_verdict(ours, theirs):
+    if INT(ours) is _BAD or INT(theirs) is _BAD:
+        return "unknown"
+    return "ok" if abs(ours - theirs) * TDH_TOLERANCE <= abs(theirs) else "differs"
 
 
 def fetch_tdh_rows(timeout=HANDLE_TIMEOUT_S, fetch=fetch_public):
@@ -2775,7 +2790,9 @@ def update_crosscheck(out, state, today, now, fetch_rows=fetch_tdh_rows, deadlin
     last = INT(st.get("t"))
     header = (_read_own(os.path.join(out, "cycles", "%d.json" % today)) or {}).get("header")
     answered = st["cutoff"] != "unknown" and st["tdh"] != "unknown"
-    due = (not answered and tries < CROSSCHECK_TRIES
+    differs = "differs" in (st["cutoff"], st["tdh"])
+    due = (((not answered and tries < CROSSCHECK_TRIES)
+            or (differs and tries < CROSSCHECK_RECHECKS))
            and (last is _BAD or not 0 <= now - last < CROSSCHECK_RETRY_S)
            and isinstance(header, dict) and INT(header.get("cutoff_number")) is not _BAD)
     timeout = _left(deadline, HANDLE_TIMEOUT_S) if due else None
@@ -2786,6 +2803,9 @@ def update_crosscheck(out, state, today, now, fetch_rows=fetch_tdh_rows, deadlin
         except Exception:              # network, HTTP, JSON: unknown, try again later
             rows = None
         cutoff, tdh = compare_tdh(header, rows, today)
+        if differs:                    # a re-read: a part that came back unknown keeps its answer
+            cutoff = st["cutoff"] if cutoff == "unknown" else cutoff
+            tdh = st["tdh"] if tdh == "unknown" else tdh
         st["cutoff"], st["tdh"], st["checked_unix"] = cutoff, tdh, now
     state["crosscheck"] = st
     res = clean({"day": today, "cutoff": st["cutoff"], "tdh": st["tdh"],

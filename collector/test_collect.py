@@ -2212,6 +2212,10 @@ class RuleMinimums(unittest.TestCase):
             shutil.rmtree(out)
 
 
+# 0.1% under 6529's 2026-11-18 total: well outside collect.TDH_TOLERANCE
+FAR_TDH = 2168968241 - 2168968241 // 1000
+
+
 class CrossCheck(unittest.TestCase):
     def setUp(self):
         self.out = tempfile.mkdtemp()
@@ -2251,12 +2255,62 @@ class CrossCheck(unittest.TestCase):
         self.assertEqual(collect.clean(r, collect.CROSSCHECK), r)
 
     def test_differs(self):
-        self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775, total_tdh=2168968241)})
+        self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775, total_tdh=FAR_TDH)})
         r = self.run_cc({})
         self.assertEqual((r["cutoff"], r["tdh"]), ("ok", "differs"))
         self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775, cutoff_number=26438212)})
         r = self.run_cc({})
         self.assertEqual((r["cutoff"], r["tdh"]), ("differs", "ok"))
+
+    def test_tdh_within_tolerance_agrees(self):
+        theirs = next(r for r in REAL_TDH if r["date"] == "2026-11-18")["total_boosted_tdh"]
+        near = theirs + theirs // collect.TDH_TOLERANCE          # exactly at the edge
+        self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775, total_tdh=near)})
+        self.assertEqual(self.run_cc({})["tdh"], "ok")
+        self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775, total_tdh=near + 2)})
+        self.assertEqual(self.run_cc({})["tdh"], "differs")
+
+    def test_differs_is_checked_again_and_clears(self):
+        self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775, total_tdh=FAR_TDH)})
+        st = {}
+        self.assertEqual(self.run_cc(st)["tdh"], "differs")
+        self.assertEqual(self.run_cc(st, now=NOW + 60)["tdh"], "differs")   # too soon
+        self.assertEqual(self.calls, 1)
+        # a failed re-read keeps the last answer
+        r = self.run_cc(st, now=NOW + collect.CROSSCHECK_RETRY_S, fail=True)
+        self.assertEqual((self.calls, r["tdh"]), (2, "differs"))
+        # 6529's side now agrees (here: ours corrected): the notice clears, then no more reads
+        self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775)})
+        r = self.run_cc(st, now=NOW + 2 * collect.CROSSCHECK_RETRY_S)
+        self.assertEqual((self.calls, r["tdh"]), (3, "ok"))
+        self.run_cc(st, now=NOW + 5 * collect.CROSSCHECK_RETRY_S)
+        self.assertEqual(self.calls, 3)
+
+    def test_partial_reread_keeps_only_the_unknown_part(self):
+        self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775, total_tdh=FAR_TDH)})
+        st = {}
+        self.assertEqual(self.run_cc(st)["tdh"], "differs")
+        rows = [dict(r) for r in REAL_TDH]
+        for r in rows:
+            r["block"] = 1                                  # cutoff now differs, tdh unreadable
+            r["total_boosted_tdh"] = None
+        r = self.run_cc(st, now=NOW + collect.CROSSCHECK_RETRY_S, rows=rows)
+        self.assertEqual((r["cutoff"], r["tdh"]), ("differs", "differs"))
+
+    def test_tdh_below_tolerance_also_differs(self):
+        theirs = next(r for r in REAL_TDH if r["date"] == "2026-11-18")["total_boosted_tdh"]
+        edge = theirs - theirs // collect.TDH_TOLERANCE
+        self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775, total_tdh=edge)})
+        self.assertEqual(self.run_cc({})["tdh"], "ok")
+        self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775, total_tdh=edge - 2)})
+        self.assertEqual(self.run_cc({})["tdh"], "differs")
+
+    def test_differs_rechecks_are_bounded(self):
+        self.cycle(DAY, {"day": DAY, "header": dict(HEADER_20775, total_tdh=FAR_TDH)})
+        st = {}
+        for i in range(collect.CROSSCHECK_RECHECKS + 10):
+            self.run_cc(st, now=NOW + i * collect.CROSSCHECK_RETRY_S)
+        self.assertEqual(self.calls, collect.CROSSCHECK_RECHECKS)
 
     def test_failed_read_is_unknown_never_differs(self):
         st = {}
