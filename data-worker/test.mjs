@@ -304,5 +304,72 @@ await check("an older releases.json = 409", await POST(body([await net(), ["rele
 await check("releases.json signed as network.json = 403", await POST(body([["releases.json", await signed("releases.json", { generated_unix: NOW + 1 }, TEST, { as: "network.json" })]])), 403);
 assert.equal(await text("releases.json"), rel1); ok.push("refused releases.json changed nothing");
 
+// ---- failover between the main and the backup collector -----------------------------------
+{
+  const BK = await makeKey();
+  const P2 = [...PINS, { ...BK.pin, backup: true }];
+  const post = (pairs, pins = P2) => POST(body(pairs), pins);
+  const read = async (name) => (await GET(name, P2)).text();
+  // One collector's run at the present time: network.json, chain.json (head `lag` s old), validators.json.
+  let n = 0;
+  const run = async (who, { lag = 60, gen = NOW, extra = [] } = {}) => [
+    ["network.json", await signed("network.json", { generated_unix: gen, n: ++n }, who)],
+    ["chain.json", await signed("chain.json", { generated_unix: gen, head: { height: n, time: (NOW - lag) * 1000 } }, who)],
+    ["validators.json", await signed("validators.json", { n, who: who === BK ? "b" : "m" }, who)], ...extra];
+  const who = async (name) => JSON.parse(await read(name)).key === BK.pin.id ? "backup" : "main";
+  NOW += 3600; resetIsolate();
+  await check("failover: main writes", await post(await run(TEST)), 204);
+  await check("failover: a backup key that is not pinned = 403", await post(await run(BK), PINS), 403);
+  await check("failover: the backup is refused while main is alive = 423", await post(await run(BK)), 423);
+  assert.equal(await who("network.json"), "main");
+  NOW += 60;
+  const lastMain = await run(TEST, { extra: [["blocks.json", await signed("blocks.json", { generated_unix: NOW })]] });
+  await check("failover: main's last run", await post(lastMain), 204);
+  NOW += 600;
+  await check("failover: still refused at 600 s", await post(await run(BK)), 423);
+  NOW += 1; restartObject(); resetIsolate();
+  const mixed = [...(await run(BK)).slice(0, 2), ...(await run(TEST)).slice(2)];
+  await check("failover: two collectors in one batch = 403", await post(mixed), 403);
+  const b1 = await run(BK, { extra: [["blocks.json", await signed("blocks.json", { generated_unix: NOW - 5000 }, BK)]] });
+  await check("failover: main silent for 601 s, the backup writes (after a restart)", await post(b1), 204);
+  for (const f of ["network.json", "chain.json", "validators.json"]) assert.equal(await who(f), "backup", f);
+  assert.equal(await who("blocks.json"), "main"); ok.push("failover: main's newer blocks.json is kept, and served, over the backup's older one");
+  await check("failover: main's last run replayed = 423", await post(lastMain), 423);
+  await check("failover: main's last network.json replayed alone = 423", await post([lastMain[0]]), 423);
+  assert.equal(await who("network.json"), "backup"); ok.push("failover: the replays changed nothing");
+  NOW += 120;
+  await check("failover: the replays did not wake main's claim, the backup goes on", await post(await run(BK)), 204);
+  NOW += 120;
+  await check("failover: main is back", await post(await run(TEST)), 204);
+  for (const f of ["network.json", "chain.json", "validators.json"]) assert.equal(await who(f), "main", f);
+  await check("failover: the backup's old batch replayed = 423", await post(b1), 423);
+  await check("failover: the backup steps down = 423", await post(await run(BK)), 423);
+  // Main alive but its node is stuck.
+  NOW += 700;
+  await check("stuck: main 10 min behind still writes while the backup is not alive", await post(await run(TEST, { lag: 5000 })), 204);
+  NOW += 1;
+  await check("stuck: the backup, over 10 min ahead, takes the pen", await post(await run(BK)), 204);
+  NOW += 60;
+  await check("stuck: main stuck is refused = 423", await post(await run(TEST, { lag: 5060 })), 423);
+  assert.equal(await who("chain.json"), "backup");
+  NOW += 60;
+  await check("stuck: the backup goes on", await post(await run(BK)), 204);
+  NOW += 60;
+  await check("stuck: main caught up, takes the pen back", await post(await run(TEST)), 204);
+  assert.equal(await who("chain.json"), "main");
+  await check("stuck: the backup steps down = 423", await post(await run(BK)), 423);
+  // Both see an old head (the whole chain stopped): main keeps it.
+  NOW += 7200;
+  await check("chain stopped: main writes", await post(await run(TEST, { lag: 7000 })), 204);
+  await check("chain stopped: the backup is refused = 423", await post(await run(BK, { lag: 7000 })), 423);
+  // The backup stops while main is stuck: main's data is better than none.
+  NOW += 1;
+  await check("stuck again: main", await post(await run(TEST, { lag: 9000 })), 204);
+  NOW += 1;
+  await check("stuck again: the backup takes it", await post(await run(BK)), 204);
+  NOW += 601;
+  await check("stuck again, the backup silent: main writes", await post(await run(TEST, { lag: 9601 })), 204);
+}
+
 console.log(ok.map((x) => "ok  " + x).join("\n"));
 console.log(`\n${ok.length} checks passed`);

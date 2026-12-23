@@ -56,7 +56,7 @@ each POST (it is the network in between); it is never part of anything the apps 
 - `worker.js`: wiring only (default export + the `LiveStore` class export).
 - `wrangler.toml`: Durable Object binding `LIVE` → `LiveStore`, migration `v1`
   (`new_sqlite_classes`), rate limit `RL` (namespace 6530; the push relay uses 6529).
-- `test.mjs`, `fixtures/`: `node test.mjs` (54 checks). `live-envelope.json` is a real
+- `test.mjs`, `fixtures/`: `node test.mjs` (60 checks). `live-envelope.json` is a real
   `live.json` from `live.py`'s dry run against the node, signed through `sign.py`'s
   `sign_envelope` with a THROWAWAY key (public part `test-key.spki.b64`; the private part was
   never kept in this folder). `real-signed-network.json` is the published, production-signed
@@ -66,7 +66,7 @@ each POST (it is the network in between); it is never part of anything the apps 
 
 ```sh
 cd live-worker
-node test.mjs                      # must end "54 checks passed"
+node test.mjs                      # must end "60 checks passed"
 npx wrangler whoami                # the Casa NUA account
 npx wrangler deploy --dry-run      # bundles, checks wrangler.toml, uploads nothing
 npx wrangler deploy                # first deploy: applies migration v1 (creates LiveStore)

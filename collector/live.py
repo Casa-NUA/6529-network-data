@@ -362,7 +362,8 @@ def compact(p):
 
 def envelope(raw, key):
     key_id, pub = sign.public_key(key)
-    if key_id not in PINNED_IDS:
+    # The backup collector (COLLECTOR_ROLE=backup) signs with its own key; the Worker decides.
+    if key_id not in PINNED_IDS and os.environ.get("COLLECTOR_ROLE") != "backup":
         raise Skip("signing key %s is not one of the pinned keys" % key_id)
     fd, pub_pem = tempfile.mkstemp(suffix=".pem")
     try:
@@ -383,6 +384,8 @@ def post(url, text):
         with OPENER.open(req, timeout=POST_TIMEOUT) as r:
             r.read(1024)
     except urllib.error.HTTPError as e:
+        if e.code == 423 and os.environ.get("COLLECTOR_ROLE") == "backup":
+            return                     # the main collector is alive: nothing to do, nothing to log
         raise Skip("worker answered %d" % e.code)
 
 

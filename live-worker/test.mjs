@@ -186,5 +186,36 @@ for (const s of p.slots) {
 }
 ok.push("fixture payload: 60 slots newest first, bitmaps sized to keys, set bits <= votes");
 
+// ---- failover: the backup collector's own key ---------------------------------------------
+{
+  resetIsolate(); restartObject();
+  const P2 = [...PINNED, testPin, { ...pin2, backup: true }, ];
+  const bk = async (gen) => signed(at(gen));                       // pin2 = the backup here
+  const kpM = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const spkiM = new Uint8Array(await crypto.subtle.exportKey("spki", kpM.publicKey));
+  const pinM = { id: await idOf(spkiM), spki: Buffer.from(spkiM).toString("base64") };
+  P2.push(pinM);
+  const mainEnv = async (gen) => {
+    const payload = JSON.stringify(at(gen));
+    const raw = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, kpM.privateKey, new TextEncoder().encode("live.json\n" + payload)));
+    return JSON.stringify({ alg: "ECDSA-P256-SHA256", format: 2, key: pinM.id, name: "live.json", payload, sig: Buffer.from(toDer(raw)).toString("base64") });
+  };
+  NOW += 1000;
+  await check("failover: main writes", await POST(await mainEnv(NOW), P2), 204);
+  const mainAt = NOW;
+  NOW = mainAt + 90;
+  await check("failover: the backup is refused at 90 s = 423", await POST(await bk(NOW), P2), 423);
+  NOW += 1; resetIsolate(); restartObject();
+  const b1 = await bk(NOW);
+  await check("failover: main silent 91 s, the backup writes", await POST(b1, P2), 204);
+  assert.equal(await (await GET()).text(), b1);
+  NOW += 30;
+  await check("failover: the backup goes on", await POST(await bk(NOW), P2), 204);
+  NOW += 30;
+  await check("failover: main is back", await POST(await mainEnv(NOW), P2), 204);
+  NOW += 5;
+  await check("failover: the backup steps down = 423", await POST(await bk(NOW), P2), 423);
+}
+
 console.log(ok.map((x) => "ok  " + x).join("\n"));
 console.log(`\n${ok.length} checks passed`);
