@@ -58,8 +58,9 @@ Timing (18 Nov 2026): the collector runs every 2 minutes. Each run sends the sig
 that changed to the data Worker (below). A commit is pushed here only when the last push
 was at least 4 minutes ago and something changed; the chain's head (`chain.json`,
 `blocks.json`, `awards.json`, `health.json`) moves all the time, so with 2-minute runs that is every second run
-(every 4 minutes). This makes many small commits; old history
-may be trimmed from time to time, as readers only need the current files.
+(every 4 minutes). This makes many small commits, and the
+history is kept: whatever is published here stays public, including wallets, transfers and the
+minutes in which each machine voted, even after an account stops validating.
 
 Why GitHub is not pushed more often: GitHub serves these raw files through a cache that
 keeps each file for 5 minutes (`cache-control: max-age=300`). A reader can therefore be
@@ -175,8 +176,10 @@ documented by 6529 and may change with a release: when the check fails, `blocks.
 is simply not refreshed, and its `generated_unix` shows its age.
 
 Another independent collector of the same network data is
-[6529scan](https://github.com/nothingbugger/6529scan); its cycle roots can be compared
-with these.
+[6529scan](https://github.com/nothingbugger/6529scan); its cycle roots matched these
+up to day 20786 (29 Nov 2026). Since then it has been running an older validator version and an
+older rule (checked on 23 Dec 2026), so its later days differ and cannot be used to check these.
+The sure way to compare is your own node (above).
 
 ## Running it as a publisher
 
@@ -268,8 +271,7 @@ When the node no longer has the identity routes, or no account is known any more
 collector stops publishing both files (they leave the signed set) rather than re-signing old
 records. Readers ignore either file once its `generated_unix` is 3 hours old.
 
-Both files are signed like the others. They are not sent to the data Worker yet (it accepts
-only the names it knows): readers take them from GitHub until the Worker is updated.
+Both files are signed like the others, and sent to the data Worker like them.
 
 ## 6529's release feed (18 Nov 2026)
 
@@ -341,6 +343,16 @@ older one. The apps read the Worker first and these GitHub files when it does no
 they check every signature themselves either way. This repository stays the public archive.
 See `data-worker/README.md`.
 
+## A second collector (23 Dec 2026)
+
+The collector can also run on a second machine, in another place and on another network, with its own
+validator node and its own signing key (`collector/backup.py`, `collector/backup-install.sh`). While
+this one publishes, the second only keeps itself ready: the Workers refuse its files. When this one
+has published nothing for 10 minutes (90 seconds for the live chain), or its node is clearly behind
+the chain, the Workers accept the second one's files, and go back to this one as soon as it returns.
+The second machine never writes to this repository, so during such a time the files here stay as they
+were. Its key counts only once it is listed under "Signatures" and in the apps.
+
 ## Contact
 
 Questions, corrections and security reports: bugs@nua.casa
@@ -375,5 +387,5 @@ behind the chain.
 Known limit: the feed comes from one node. When that node or its machine stops (sleep, network,
 restart, update), the feed goes stale at the same moment that node's own key stops voting on the
 chain, so an observer comparing the two over several outages could work out which account runs the
-collecting node. The files above have the same property at a coarser 5-minute grain. The fix is to
-feed the collector from a separate, non-voting validator; planned.
+collecting node. The files above have the same property, so the account that runs the collecting node
+should be treated as possible to identify. The fix is to feed the collector from a separate, non-voting validator; planned.

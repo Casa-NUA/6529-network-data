@@ -35,7 +35,7 @@ always calls `handle()` with the production pins; only `test.mjs` passes an extr
 GETs: each isolate reuses the latest envelope it read or stored for 3 s, so a burst of GETs
 costs one Durable Object request; the 5-minute staleness is still checked on every GET.
 Abuse of GET: a WAF rate limiting rule cannot be set on a `workers.dev` address (it is not a
-zone of this account). Two options: (a) the optional `RL_GET` binding (commented out in
+zone of this account). Two options: (a) the `RL_GET` binding (on, in
 `wrangler.toml`, 60 GETs a minute per address; the app makes 6), or (b) serve the Worker on a
 custom domain of a Cloudflare zone and add a rate limiting rule there, e.g. *URI path equals
 `/v1/live` and method GET: 120 requests per 60 s per IP → block for 60 s*, then point the apps
@@ -104,7 +104,7 @@ that is. What was checked and done:
    instant it makes it, and a block of its own that never propagated would exist only here.
    `live.py` publishes a block only once the chain has confirmed it, by one rule that is the
    same for every account and never uses which account runs the node: a later block (slot at
-   least 15 s old) made by a different account, and at least 3 keys of other accounts whose
+   least 30 s old) made by a different account, and at least 3 keys of other accounts whose
    votes, cast at the block's slot or later, are carried in blocks made by other accounts.
    The head shown is the newest confirmed block; empty slots only up to it; `day_blocks`
    leaves unconfirmed blocks out. Cost: in 12 dry runs the head shown started 53 to 163 s
