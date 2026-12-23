@@ -67,6 +67,11 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(mine, "w") as f:
         f.write("mine")
     ok("two missing days copied", backup.history(data, fetch) == 2)
+    ok("nothing left to copy", backup.history(data, fetch) == 0)
+    half = data + "/days/%d.json" % (today - 1)
+    with open(half, "w") as f:
+        f.write('{"half": 1}')
+    ok("yesterday, closed here from half a day, is replaced by main's", backup.history(data, fetch) == 1)
     ok("own day kept", open(mine).read() == "mine")
     ok("today never asked", "days/%d.json" % today not in asked)
     ok("copied text is the signed payload",
@@ -80,6 +85,10 @@ with tempfile.TemporaryDirectory() as tmp:
         try:
             backup.history(data, fetch)
         except ValueError:
+            pass
+        else:
+            return not os.path.exists(p)
+        try:
             return not os.path.exists(p)
         finally:
             files[name] = saved
@@ -92,4 +101,29 @@ with tempfile.TemporaryDirectory() as tmp:
     t["payload"] = t["payload"].replace("[]", "[1]")
     ok("changed payload refused", refused(y, json.dumps(t)))
     ok("wrong day inside refused", refused(y, env(y, day(today - 9))))
+
+    # Signed days and streak from main.
+    W1, W2, W3 = ("0x" + c * 40 for c in "abc")
+    acc = lambda w, d, s, last: {"wallet": w, "signed_days": d, "streak": s,
+                                 "machines": [{"code": "0000000" + w[2], "last_signed_day": last,
+                                               "today": "SIGNED" if last == today else "NOT_YET"}]}
+    files["network.json"] = env("network.json", {"generated_unix": now - 60, "today": today})
+    files["validators.json"] = env("validators.json", {"cycle_day": today, "accounts": [
+        acc(W1, 47, 45, today), acc(W2, 47, 45, today - 1), acc(W3, None, None, None)]})
+    st = os.path.join(tmp, "state.json")
+    with open(st, "w") as f:
+        json.dump({"sign_counts": {W1: {"days": 40, "streak": 1, "through": today - 5}}, "other": 1}, f)
+    ok("counts of two accounts taken", backup.counts(st, fetch, now) == 2)
+    got = json.load(open(st))
+    ok("signed today is not counted twice", got["sign_counts"][W1] == {"days": 46, "streak": 44, "through": today - 1})
+    ok("not signed yet today", got["sign_counts"][W2] == {"days": 47, "streak": 45, "through": today - 1})
+    ok("the rest of the state stays", got["other"] == 1 and W3 not in got["sign_counts"])
+    ok("again: nothing to change", backup.counts(st, fetch, now) == 0)
+    ok("main silent: nothing taken", backup.counts(st, fetch, now + 601) == 0)
+    files["validators.json"] = env("validators.json", {"cycle_day": today, "accounts": []}, other, oid)
+    try:
+        backup.counts(st, fetch, now)
+        ok("another key refused", False)
+    except backup.Untrusted:
+        ok("another key refused", True)
 print("%d checks passed" % n)

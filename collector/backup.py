@@ -3,9 +3,10 @@
 
     python3 -I -B backup.py needed --data state/data --key-id <this machine's key id>
         exit 0: this machine should publish now; exit 3: the main collector is doing its job.
-    python3 -I -B backup.py history --data state/data
-        copies the past days this machine does not have (days/<day>.json), each only after its
-        signature by the MAIN collector's key (or its reserve) verified.
+    python3 -I -B backup.py sync --data state/data --state state/collector-state.json
+        while the MAIN collector is the one publishing, takes from it what this machine may have
+        missed while it was off: past days (days/<day>.json) and each account's signed days and
+        streak. Only from files whose signature by main's key (or its reserve) verified.
 
 "needed" only saves traffic: the Worker makes the same decision itself, from signed facts
 (data-worker/data.js, DataStore), and refuses the backup while the main one is alive.
@@ -45,11 +46,15 @@ def envelope(name, fetch=None):
     return e
 
 
+class Untrusted(ValueError):
+    pass
+
+
 def trusted(e):
     """The payload text, only if one of PINNED signed it under its name."""
     spki = PINNED.get(e.get("key"))
     if not spki or e.get("format") != 2 or e.get("alg") != sign.ALG:
-        raise ValueError("not signed by the main collector")
+        raise Untrusted("not signed by the main collector")
     fd, pem = tempfile.mkstemp(suffix=".pem")
     try:
         with os.fdopen(fd, "w") as f:
@@ -81,7 +86,8 @@ def needed(net, chain, own_head, own_id, now):
 
 
 def history(data, fetch=None):
-    """Past days missing here, from the Worker. Never replaces a file this machine has."""
+    """Past days from main: the ones missing here, and the two newest whatever is here (a day
+    this machine saw only in part was closed from what it had seen; main's copy wins)."""
     index = json.loads(trusted(envelope("days/index.json", fetch)))
     days = index.get("days") if isinstance(index, dict) else None
     if not isinstance(days, list):
@@ -91,9 +97,18 @@ def history(data, fetch=None):
     today, got = int(time.time() // 86400), 0
     for d in [d for d in days if isinstance(d, int) and not isinstance(d, bool) and 10000 <= d < today][-MOST_DAYS:]:
         path = os.path.join(folder, "%d.json" % d)
-        if os.path.lexists(path):
+        if os.path.lexists(path) and d < today - 2:
             continue
-        text = trusted(envelope("days/%d.json" % d, fetch))
+        try:
+            text = trusted(envelope("days/%d.json" % d, fetch))
+        except Untrusted:
+            continue                   # the backup's own copy, from a time it was publishing
+        try:
+            with open(path, encoding="utf-8") as f:
+                if f.read() == text:
+                    continue
+        except OSError:
+            pass
         rec = json.loads(text)
         if not isinstance(rec, dict) or rec.get("day") != d or not isinstance(rec.get("accounts"), list):
             raise ValueError("odd day file %d" % d)
@@ -102,16 +117,55 @@ def history(data, fetch=None):
     return got
 
 
+def counts(state_path, fetch=None, now=None):
+    """Each account's signed days and streak as main has them (collect.py "sign_counts"), through
+    yesterday. Only from main's validator list of today, published in the last MAIN_SILENT_S."""
+    now = int(time.time()) if now is None else now
+    net = json.loads(trusted(envelope("network.json", fetch)))
+    gen = net.get("generated_unix")
+    if not isinstance(gen, int) or now - gen > MAIN_SILENT_S:
+        return 0
+    vals = json.loads(trusted(envelope("validators.json", fetch)))
+    day = vals.get("cycle_day")
+    if not collect._req_int(day) or day != net.get("today"):
+        return 0
+    with open(state_path, encoding="utf-8") as f:
+        state = json.load(f)
+    have = state.get("sign_counts")
+    have = have if isinstance(have, dict) else {}
+    n = 0
+    for a in vals.get("accounts") or []:
+        w = collect.clean(a.get("wallet"), collect.WALLET)
+        days, streak = a.get("signed_days"), a.get("streak")
+        if w in (collect._BAD, None) or not collect._req_int(days) or not collect._req_int(streak):
+            continue
+        t = 1 if collect._day_signed(a, day) else 0
+        if days < t or streak < t or streak > days:
+            continue
+        e = {"days": days - t, "streak": streak - t, "through": day - 1}
+        if have.get(w.lower()) != e:
+            have[w.lower()] = e
+            n += 1
+    if n:
+        state["sign_counts"] = have
+        sign.write_text(state_path, json.dumps(state))
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=("needed", "history"))
+    ap.add_argument("what", choices=("needed", "sync"))
     ap.add_argument("--data", required=True)
     ap.add_argument("--key-id")
+    ap.add_argument("--state")
     a = ap.parse_args()
-    if a.what == "history":
+    if a.what == "sync":
+        if envelope("network.json").get("key") not in PINNED:
+            return 0                   # this machine is the one publishing: nothing to take
         n = history(a.data)
-        if n:
-            print("history: %d past days copied" % n)
+        c = counts(a.state) if a.state and os.path.exists(a.state) else 0
+        if n or c:
+            print("sync: %d past days, %d accounts' counts" % (n, c))
         return 0
     if not re.match(r"^[0-9a-f]{16}\Z", a.key_id or ""):
         ap.error("needed takes --key-id")

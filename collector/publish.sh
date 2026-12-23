@@ -90,6 +90,9 @@ if [ -d "$STATE/signed" ]; then
   BODY="$HERE/state/worker-body.json"
   POSTED="$HERE/state/worker-posted.json"
   rm -f "$BODY" "$POSTED.next"
+  # Silent for over 10 minutes: the backup collector may have written there meanwhile
+  # (data-worker/data.js), so everything is sent again.
+  if [ -f "$POSTED" ] && [ $(( $(date +%s) - $(stat -f %m "$POSTED") )) -ge 600 ]; then rm -f "$POSTED"; fi
   if out="$($PY "$HERE/sign.py" --data "$STATE" --batch "$BODY" --posted "$POSTED" 2>&1)"; then
     n="${out%% *}"
     case "$out" in *" | "*) echo "worker: left out: ${out#* | } $(date -u +%H:%MZ)" ;; esac

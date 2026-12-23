@@ -28,7 +28,7 @@ if ! /usr/bin/xcode-select -p >/dev/null 2>&1; then
   /usr/bin/xcode-select --install >/dev/null 2>&1 || true
   stop "falta um componente da Apple (Command Line Tools). Aceite a janela que abriu, espere terminar e rode este comando de novo."
 fi
-/usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null \
+/usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null \
   || stop "o Python da Apple neste Mac é antigo ($(/usr/bin/python3 --version 2>&1)). Atualize as Command Line Tools em Ajustes > Atualização de Software e rode de novo."
 
 say "2/6  Copiando os programas"
@@ -36,6 +36,15 @@ umask 077
 mkdir -p "$DEST/state/data" "$DEST/tmp-live" "$AGENTS"
 chmod 700 "$DEST"
 if git -C "$DEST" rev-parse --is-inside-work-tree >/dev/null 2>&1; then stop "a pasta de destino está dentro de um repositório git."; fi
+# From here to the end the jobs are off; if anything below stops this script, the ones that were
+# installed before come back on.
+DONE=0
+again() {
+  [ "$DONE" = 1 ] && return 0
+  for j in $JOBS; do [ -f "$AGENTS/$j.plist" ] && launchctl bootstrap "$U" "$AGENTS/$j.plist" 2>/dev/null; done
+  return 0
+}
+trap again EXIT
 for j in $JOBS; do launchctl bootout "$U/$j" 2>/dev/null || true; done
 for f in backup-publish.sh backup.py collect.py live.py sign.py; do
   [ -f "$SRC/$f" ] || stop "falta o arquivo $f ao lado deste."
@@ -100,6 +109,7 @@ job("casa.nua.6529-backup-live", ["/usr/bin/python3", "-I", "-B", dest + "/live.
     {"LIVE_LOG": live, "LIVE_URL": "https://monitor6529-live.casanua.workers.dev/v1/live", "TMPDIR": dest + "/tmp-live/"})
 EOF
 for j in $JOBS; do launchctl bootstrap "$U" "$AGENTS/$j.plist"; done
+DONE=1
 
 if pmset -g 2>/dev/null | awk '$1=="sleep" && $2!="0" {f=1} END {exit !f}'; then
   say "ATENÇÃO: este Mac entra em repouso sozinho. Em Ajustes > Energia, ligue \"Impedir repouso automático quando a tela estiver desligada\" e \"Iniciar automaticamente após falha de energia\"."

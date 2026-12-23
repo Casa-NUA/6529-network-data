@@ -215,6 +215,15 @@ ok.push("fixture payload: 60 slots newest first, bitmaps sized to keys, set bits
   await check("failover: main is back", await POST(await mainEnv(NOW), P2), 204);
   NOW += 5;
   await check("failover: the backup steps down = 423", await POST(await bk(NOW), P2), 423);
+  // The backup's clock 25 s ahead: main comes back within a round, never refused for ever.
+  NOW += 200;
+  await check("clocks: the backup, 25 s ahead, writes", await POST(await bk(NOW + 25), P2), 204);
+  let got = [];
+  for (let i = 0; i < 6; i++) {
+    NOW += 30; resetIsolate();
+    got.push((await POST(await mainEnv(NOW - 5), P2)).status, (await POST(await bk(NOW + 25), P2)).status);
+  }
+  assert.deepEqual(got.slice(2), [204, 423, 204, 423, 204, 423, 204, 423, 204, 423], got.join()); ok.push("clocks: main has it back at the latest in its second round, and keeps it");
 }
 
 console.log(ok.map((x) => "ok  " + x).join("\n"));

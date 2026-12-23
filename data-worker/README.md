@@ -20,7 +20,7 @@ stored (also a name with a query string) · `429` (`RL_GET`) · `503` if storage
 `405` other method. A `/` in the name may be sent as is or as `%2F`.
 
 Names (the allow-list): `network.json`, `validators.json`, `blocks.json`, `chain.json`,
-`awards.json`, `history.json`, `releases.json` (from 18 Nov 2026), `health.json` (from 20 Nov 2026), `blockdays.json` (from 28 Nov 2026), `awarddays.json` (from 29 Nov 2026), `cycles/index.json`,
+`awards.json`, `history.json`, `releases.json` (from 18 Nov 2026), `health.json` (from 20 Nov 2026), `blockdays.json` (from 28 Nov 2026), `awarddays.json` (from 29 Nov 2026), `identities.json` and `moves.json` (from 7 Dec 2026), `cycles/index.json`,
 `cycles/<5 digits>.json`, `days/index.json`, `days/<5 digits>.json`.
 
 `POST /v1/data` (collector only), body a JSON object `{"<name>": <envelope>, ...}` (each value is
@@ -42,14 +42,16 @@ the envelope file's exact text; the Worker stores each value's exact bytes from 
 Files without `generated_unix` (`validators.json`, `cycles/*`, `days/*`, the index files)
 could be replayed from an old signed copy on their own, so the batch carries the clock: its
 sequence S is the highest `generated_unix` among the entries it actually changes (an entry
-byte for byte equal to the stored one does not count). S is stored with every entry the batch
+with the same signed payload as the stored one does not count, however its envelope is
+written: since 23 Dec 2026, when an audit found that a re-spaced copy of the current
+`network.json` could carry an old file past this check). S is stored with every entry the batch
 writes, and a file without `generated_unix` is written only by a batch whose S is greater than
 the S stored with that name (0 if new). A batch that changes no file with `generated_unix`
 cannot write any file without one (409). The collector's batches always carry the new
 `network.json` (it changes every run). So an old `validators.json` is refused alone, with an old
 `network.json` (rollback), and with the current one (same bytes, no S).
 
-An envelope byte for byte equal to the stored one is a no-op (`204`), so the collector can
+An envelope with the same signed payload as the stored one is a no-op (`204`), so the collector can
 resend everything. An equal `generated_unix` with other bytes is accepted. The Durable Object
 reads a name from storage only if it is in its stored list, and remembers only found entries,
 so GETs of unknown names cost no read and no memory.
@@ -66,7 +68,10 @@ the two write at a time, deciding only from signed facts:
 - main always writes, unless its node is stuck and the backup is alive (`423`); it has the pen back
   with its first batch once it is running and caught up;
 - a batch signed by both keys is refused (`403`);
-- over a file the other collector wrote, an older copy is left out and the newer one kept.
+- what each says about itself (its newest time, its chain head) is remembered even when its batch
+  is refused, so main is never taken for silent when it is back;
+- over a file the other collector wrote, an older copy is left out and the newer one kept; a past
+  day (`days/*`) is never replaced by the other collector's copy.
 
 The backup never writes to GitHub, so during an outage GitHub keeps main's last files. Until a
 backup key is pinned, nothing changes.
@@ -110,7 +115,7 @@ any failure writes one log line (the HTTP status, or the reason no batch was bui
 - `wrangler.toml`: Durable Object binding `DATA` → `DataStore`, migration `v1`
   (`new_sqlite_classes`), rate limits `RL` (namespace 6532) and `RL_GET` (6533); the push relay
   uses 6529, the live relay 6530 and 6531.
-- `test.mjs`, `fixtures/`: `node test.mjs` (141 checks). `fixtures/real-*.json` are files from
+- `test.mjs`, `fixtures/`: `node test.mjs` (159 checks). `fixtures/real-*.json` are files from
   `docs/data/signed/` as published (production key), unchanged. Other envelopes are signed in the
   test with throwaway WebCrypto keys: one added to the pins only there, one never pinned.
 
@@ -118,7 +123,7 @@ any failure writes one log line (the HTTP status, or the reason no batch was bui
 
 ```sh
 cd data-worker
-node test.mjs                      # must end "141 checks passed"
+node test.mjs                      # must end "159 checks passed"
 npx wrangler whoami                # the Casa NUA account
 npx wrangler deploy --dry-run      # bundles, checks wrangler.toml, uploads nothing
 npx wrangler deploy                # first deploy: applies migration v1 (creates DataStore)

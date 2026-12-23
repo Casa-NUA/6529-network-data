@@ -23,10 +23,10 @@ find "$STATE" \( -name '*.tmp' -o -name '.DS_Store' \) -type f -delete
 LOG="$HERE/backup.log"
 if [ -f "$LOG" ] && [ "$(stat -f %z "$LOG")" -gt 2000000 ]; then tail -c 200000 "$LOG" > "$LOG.tmp" && cat "$LOG.tmp" > "$LOG"; rm -f "$LOG.tmp"; fi
 
-# Past days this machine missed (it was off): once an hour, only verified files.
-H="$HERE/state/history-checked"
+# What this machine missed (it was off), from the main collector: once an hour, only verified files.
+H="$HERE/state/synced"
 if [ ! -f "$H" ] || [ $(( $(date +%s) - $(stat -f %m "$H") )) -ge 3600 ]; then
-  $PY "$HERE/backup.py" history --data "$STATE" || true
+  $PY "$HERE/backup.py" sync --data "$STATE" --state "$HERE/state/collector-state.json" || true
   touch "$H"
 fi
 
