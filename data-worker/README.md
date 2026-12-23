@@ -115,7 +115,7 @@ any failure writes one log line (the HTTP status, or the reason no batch was bui
 - `wrangler.toml`: Durable Object binding `DATA` → `DataStore`, migration `v1`
   (`new_sqlite_classes`), rate limits `RL` (namespace 6532) and `RL_GET` (6533); the push relay
   uses 6529, the live relay 6530 and 6531.
-- `test.mjs`, `fixtures/`: `node test.mjs` (159 checks). `fixtures/real-*.json` are files from
+- `test.mjs`, `fixtures/`: `node test.mjs` (163 checks). `fixtures/real-*.json` are files from
   `docs/data/signed/` as published (production key), unchanged. Other envelopes are signed in the
   test with throwaway WebCrypto keys: one added to the pins only there, one never pinned.
 
@@ -123,7 +123,7 @@ any failure writes one log line (the HTTP status, or the reason no batch was bui
 
 ```sh
 cd data-worker
-node test.mjs                      # must end "159 checks passed"
+node test.mjs                      # must end "163 checks passed"
 npx wrangler whoami                # the Casa NUA account
 npx wrangler deploy --dry-run      # bundles, checks wrangler.toml, uploads nothing
 npx wrangler deploy                # first deploy: applies migration v1 (creates DataStore)

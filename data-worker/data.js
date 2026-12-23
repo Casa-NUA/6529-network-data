@@ -196,7 +196,7 @@ export class DataStore {
       try { ({ by, now, batch } = JSON.parse(await req.text())); } catch { return new Response(null, { status: 400 }); }
       if (!["main", "backup"].includes(by) || !Number.isSafeInteger(now)) return new Response(null, { status: 400 });
       if (!Array.isArray(batch) || !batch.length || batch.length > MAX_ENTRIES) return new Response(null, { status: 400 });
-      const changed = [], kept = [];
+      const changed = [], kept = [], resigned = [];
       for (const e of batch) {
         if (!e || !allowed(e.name) || typeof e.text !== "string" || !(e.gen === null || Number.isSafeInteger(e.gen))) return new Response(null, { status: 400 });
       }
@@ -227,13 +227,18 @@ export class DataStore {
         // text: anyone can re-space a public envelope (or flip its ECDSA signature) and it still
         // verifies, and counting that as a change would lend its clock to an old file beside it
         // (audit of 23 Dec 2026).
-        if (cur && payloadOf(cur.text) === payloadOf(e.text)) continue;
+        // One thing is done: what the backup had signed takes main's signature, which every app
+        // version knows. It keeps its old sequence and counts as no change.
+        if (cur && payloadOf(cur.text) === payloadOf(e.text)) {
+          if (by === "main" && cur.by === "backup") resigned.push([e, cur]);
+          continue;
+        }
         if (cur && (cur.by || "main") !== by && older(e, cur)) { kept.push(e.name); continue; }
         if (cur && cur.gen !== null && (e.gen === null || e.gen < cur.gen)) return new Response(null, { status: 409 });
         changed.push([e, cur]);
       }
       const kh = kept.length ? { "x-kept": kept.join(",") } : {};
-      if (!changed.length) return new Response(null, { status: 204, headers: kh });
+      if (!changed.length && !resigned.length) return new Response(null, { status: 204, headers: kh });
       let seq = null;
       // Only a file strictly newer than the stored one lends its clock to the batch.
       for (const [e, cur] of changed) if (e.gen !== null && (!cur || cur.gen === null || e.gen > cur.gen) && (seq === null || e.gen > seq)) seq = e.gen;
@@ -241,6 +246,7 @@ export class DataStore {
         if (e.gen === null && (seq === null || seq <= ((cur && cur.seq) || 0))) return new Response(null, { status: 409 });
       }
       const put = new Map(changed.map(([e]) => [e.name, { gen: e.gen, seq, text: e.text, by }]));
+      for (const [e, cur] of resigned) put.set(e.name, { ...cur, text: e.text, by });
       const names = new Set([...(await this.loadNames()), ...put.keys()]);
       const evicted = [];
       for (const kind of Object.keys(KEEP)) {

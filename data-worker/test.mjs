@@ -418,6 +418,20 @@ assert.equal(await text("releases.json"), rel1); ok.push("refused releases.json 
   NOW += 60; assert.equal(await post(await run(BK, NOW)), 423); ok.push("rollback and redeploy: main is known to be alive");
 }
 
+// ---- after the hand-back, main's signature returns to files whose content did not change ----
+{
+  const BK = await makeKey(), P2 = [...PINS, { ...BK.pin, backup: true }];
+  const batch = async (who, gen, v) => body([["network.json", await signed("network.json", { generated_unix: gen }, who)], ["validators.json", await signed("validators.json", v, who)]]);
+  const by = async () => { resetIsolate(); return JSON.parse(await (await GET("validators.json", P2)).text()).key; };
+  NOW += 90000; const A = { cycle_day: 20812, a: 1 };
+  await check("resign: the backup publishes", await POST(await batch(BK, NOW, A), P2), 204);
+  assert.equal(await by(), BK.pin.id);
+  NOW += 60; await check("resign: main returns, same content", await POST(await batch(TEST, NOW, A), P2), 204);
+  assert.equal(await by(), TEST.pin.id); ok.push("resign: main's signature is served");
+  const old = await signed("validators.json", { cycle_day: 20812, a: 0 });
+  resetIsolate(); await check("resign: it lends no clock to an old file", await POST(body([["validators.json", old]]), P2), 409);
+}
+
 // ---- a public envelope written differently lends its clock to nothing (audit of 23 Dec 2026) ----
 {
   resetIsolate(); restartObject(); NOW += 3600;

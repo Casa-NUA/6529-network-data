@@ -75,20 +75,27 @@ def head_ms(chain):
 
 def needed(net, chain, own_head, own_id, now):
     """True when the Worker's files are this machine's own (keep going until it says 423), are
-    over MAIN_SILENT_S old, or show a chain over HEAD_BEHIND_S behind this machine's."""
+    over MAIN_SILENT_S old, or show a chain over HEAD_BEHIND_S behind this machine's. Never while
+    this machine's own node is catching up: its head must be recent, or at least as new as the one
+    in the Worker (the whole chain may have halted)."""
+    theirs = head_ms(json.loads(chain["payload"])) if chain else None
+    if not own_head or (now * 1000 - own_head > HEAD_BEHIND_S * 1000 and (not theirs or own_head < theirs)):
+        return False
     if net.get("key") == own_id:
         return True
     gen = json.loads(net["payload"]).get("generated_unix")
     if not isinstance(gen, int) or now - gen > MAIN_SILENT_S:
         return True
-    theirs = head_ms(json.loads(chain["payload"])) if chain else None
-    return bool(theirs and own_head and own_head - theirs > HEAD_BEHIND_S * 1000)
+    return bool(theirs and own_head - theirs > HEAD_BEHIND_S * 1000)
 
 
 def history(data, fetch=None):
     """Past days from main: the ones missing here, and the two newest whatever is here (a day
     this machine saw only in part was closed from what it had seen; main's copy wins)."""
-    index = json.loads(trusted(envelope("days/index.json", fetch)))
+    try:
+        index = json.loads(trusted(envelope("days/index.json", fetch)))
+    except Untrusted:
+        return 0                       # still the backup's own copy: main has not rewritten it yet
     days = index.get("days") if isinstance(index, dict) else None
     if not isinstance(days, list):
         raise ValueError("odd days/index.json")

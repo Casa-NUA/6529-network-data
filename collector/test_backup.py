@@ -49,6 +49,11 @@ with tempfile.TemporaryDirectory() as tmp:
     ok("no chain file: the age decides", not backup.needed(net(60), None, own, oid, now))
     ok("already publishing: goes on", backup.needed(net(60, k=other, kid=oid), chain(60), own, oid, now))
 
+    ok("main silent, but this node is 5 hours behind", not backup.needed(net(700), chain(760), own - 5 * 3600 * 1000, oid, now))
+    ok("main silent, no head of its own", not backup.needed(net(700), chain(760), None, oid, now))
+    ok("main silent, the whole chain halted", backup.needed(net(700), chain(9000), own - 9000 * 1000, oid, now))
+    ok("publishing, then its node falls back", not backup.needed(net(60, k=other, kid=oid), chain(700), own - 5000 * 1000, oid, now))
+
     backup.PINNED = {mid: mspki}
     today = int(time.time() // 86400)
     day = lambda d: {"day": d, "accounts": []}

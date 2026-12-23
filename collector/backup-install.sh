@@ -41,7 +41,7 @@ if git -C "$DEST" rev-parse --is-inside-work-tree >/dev/null 2>&1; then stop "a 
 DONE=0
 again() {
   [ "$DONE" = 1 ] && return 0
-  for j in $JOBS; do [ -f "$AGENTS/$j.plist" ] && launchctl bootstrap "$U" "$AGENTS/$j.plist" 2>/dev/null; done
+  for j in $JOBS; do [ -f "$AGENTS/$j.plist" ] && { launchctl bootstrap "$U" "$AGENTS/$j.plist" 2>/dev/null || true; }; done
   return 0
 }
 trap again EXIT
