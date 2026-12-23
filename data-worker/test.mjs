@@ -304,5 +304,160 @@ await check("an older releases.json = 409", await POST(body([await net(), ["rele
 await check("releases.json signed as network.json = 403", await POST(body([["releases.json", await signed("releases.json", { generated_unix: NOW + 1 }, TEST, { as: "network.json" })]])), 403);
 assert.equal(await text("releases.json"), rel1); ok.push("refused releases.json changed nothing");
 
+// ---- failover between the main and the backup collector -----------------------------------
+{
+  const BK = await makeKey();
+  const P2 = [...PINS, { ...BK.pin, backup: true }];
+  const post = (pairs, pins = P2) => POST(body(pairs), pins);
+  const read = async (name) => (await GET(name, P2)).text();
+  // One collector's run at the present time: network.json, chain.json (head `lag` s old), validators.json.
+  let n = 0;
+  const run = async (who, { lag = 60, gen = NOW, extra = [] } = {}) => [
+    ["network.json", await signed("network.json", { generated_unix: gen, n: ++n }, who)],
+    ["chain.json", await signed("chain.json", { generated_unix: gen, head: { height: n, time: (NOW - lag) * 1000 } }, who)],
+    ["validators.json", await signed("validators.json", { n, who: who === BK ? "b" : "m" }, who)], ...extra];
+  const who = async (name) => JSON.parse(await read(name)).key === BK.pin.id ? "backup" : "main";
+  NOW += 3600; resetIsolate();
+  await check("failover: main writes", await post(await run(TEST)), 204);
+  await check("failover: a backup key that is not pinned = 403", await post(await run(BK), PINS), 403);
+  await check("failover: the backup is refused while main is alive = 423", await post(await run(BK)), 423);
+  assert.equal(await who("network.json"), "main");
+  NOW += 60;
+  const lastMain = await run(TEST, { extra: [["blocks.json", await signed("blocks.json", { generated_unix: NOW })]] });
+  await check("failover: main's last run", await post(lastMain), 204);
+  NOW += 600;
+  await check("failover: still refused at 600 s", await post(await run(BK)), 423);
+  NOW += 1; restartObject(); resetIsolate();
+  const mixed = [...(await run(BK)).slice(0, 2), ...(await run(TEST)).slice(2)];
+  await check("failover: two collectors in one batch = 403", await post(mixed), 403);
+  const b1 = await run(BK, { extra: [["blocks.json", await signed("blocks.json", { generated_unix: NOW - 5000 }, BK)]] });
+  await check("failover: main silent for 601 s, the backup writes (after a restart)", await post(b1), 204);
+  for (const f of ["network.json", "chain.json", "validators.json"]) assert.equal(await who(f), "backup", f);
+  assert.equal(await who("blocks.json"), "main"); ok.push("failover: main's newer blocks.json is kept, and served, over the backup's older one");
+  await check("failover: main's last run replayed = 423", await post(lastMain), 423);
+  await check("failover: main's last network.json replayed alone = 423", await post([lastMain[0]]), 423);
+  assert.equal(await who("network.json"), "backup"); ok.push("failover: the replays changed nothing");
+  NOW += 120;
+  await check("failover: the replays did not wake main's claim, the backup goes on", await post(await run(BK)), 204);
+  NOW += 120;
+  await check("failover: main is back", await post(await run(TEST)), 204);
+  for (const f of ["network.json", "chain.json", "validators.json"]) assert.equal(await who(f), "main", f);
+  await check("failover: the backup's old batch replayed = 423", await post(b1), 423);
+  await check("failover: the backup steps down = 423", await post(await run(BK)), 423);
+  // Main alive but its node is stuck.
+  NOW += 700;
+  await check("stuck: main 10 min behind still writes while the backup is not alive", await post(await run(TEST, { lag: 5000 })), 204);
+  NOW += 1;
+  await check("stuck: the backup, over 10 min ahead, takes the pen", await post(await run(BK)), 204);
+  NOW += 60;
+  await check("stuck: main stuck is refused = 423", await post(await run(TEST, { lag: 5060 })), 423);
+  assert.equal(await who("chain.json"), "backup");
+  NOW += 60;
+  await check("stuck: the backup goes on", await post(await run(BK)), 204);
+  NOW += 60;
+  await check("stuck: main caught up, takes the pen back", await post(await run(TEST)), 204);
+  assert.equal(await who("chain.json"), "main");
+  await check("stuck: the backup steps down = 423", await post(await run(BK)), 423);
+  // Both see an old head (the whole chain stopped): main keeps it.
+  NOW += 7200;
+  await check("chain stopped: main writes", await post(await run(TEST, { lag: 7000 })), 204);
+  await check("chain stopped: the backup is refused = 423", await post(await run(BK, { lag: 7000 })), 423);
+  // The backup stops while main is stuck: main's data is better than none.
+  NOW += 1;
+  await check("stuck again: main, 2000 s behind a backup heard from a moment ago = 423", await post(await run(TEST, { lag: 9000 })), 423);
+  NOW += 1;
+  await check("stuck again: the backup takes it", await post(await run(BK)), 204);
+  NOW += 601;
+  await check("stuck again, the backup silent: main writes", await post(await run(TEST, { lag: 9601 })), 204);
+}
+
+// ---- coming back when the clocks or the timing are against it (review of 23 Dec 2026) --------
+{
+  const BK = await makeKey();
+  const P2 = [...PINS, { ...BK.pin, backup: true }];
+  let n = 0;
+  const run = async (who, gen, lag = 60) => body([
+    ["network.json", await signed("network.json", { generated_unix: gen, n: ++n }, who)],
+    ["chain.json", await signed("chain.json", { generated_unix: gen, head: { height: n, time: (NOW - lag) * 1000 } }, who)],
+    ["validators.json", await signed("validators.json", { cycle_day: 20811, n }, who)]]);
+  const post = async (t) => { resetIsolate(); return (await POST(t, P2)).status; };
+  const rounds = async (label, mainStamp, bkStamp, gap, k = 8) => {
+    NOW += 7200; restartObject();
+    assert.equal(await post(await run(BK, NOW - bkStamp)), 204, label);
+    const got = [];
+    for (let i = 0; i < k; i++) {
+      NOW += 120 - gap; got.push(await post(await run(TEST, NOW - mainStamp)));
+      NOW += gap; got.push(await post(await run(BK, NOW - bkStamp)));
+    }
+    assert.deepEqual(got.slice(2), Array.from({ length: 2 * k - 2 }, (_, i) => (i % 2 ? 423 : 204)), label + ": " + got.join());
+    ok.push(label + ": main has the pen back by its second round, for good");
+  };
+  await rounds("clocks: the backup 200 s ahead", 0, -200, 10);
+  await rounds("clocks: main slow to post (40 s), the backup fast", 40, 10, 10);
+  // Main stuck, the backup slow to post: the backup gets the pen and keeps it.
+  NOW += 7200; assert.equal(await post(await run(TEST, NOW)), 204);
+  const got = [];
+  for (let i = 0; i < 8; i++) { NOW += 110; got.push(await post(await run(TEST, NOW, 9000 + i * 120))); NOW += 10; got.push(await post(await run(BK, NOW - 40))); }
+  assert.deepEqual(got.slice(2), Array.from({ length: 14 }, (_, i) => (i % 2 ? 204 : 423)), got.join()); ok.push("stuck: a slow backup still takes over from the second round");
+  // A head from the future does not make main look stuck.
+  NOW += 7200; assert.equal(await post(await run(TEST, NOW)), 204);
+  NOW += 60; await check("head: the backup's, a day in the future, says nothing = 423", new Response(null, { status: await post(await run(BK, NOW, -86400)) }), 423);
+  NOW += 60; assert.equal(await post(await run(TEST, NOW)), 204); ok.push("head: main goes on");
+  // Past days and older days of the other collector stay.
+  const read = async (name) => (await GET(name, P2)).text();
+  const m = await signed("days/99990.json", { day: 99990, by: "main" }), b = await signed("days/99990.json", { day: 99990, by: "backup" }, BK);
+  NOW += 60; await check("days: main's past day", await POST(body([["network.json", await signed("network.json", { generated_unix: NOW })], ["days/99990.json", m], ["blockdays.json", await signed("blockdays.json", { day: 20811 })]]), P2), 204);
+  NOW += 700; resetIsolate();
+  await check("days: the backup sends its own", await POST(body([["network.json", await signed("network.json", { generated_unix: NOW }, BK)], ["days/99990.json", b], ["blockdays.json", await signed("blockdays.json", { day: 20790 }, BK)]]), P2), 204);
+  resetIsolate(); assert.equal(await read("days/99990.json"), m); assert.equal(JSON.parse(await read("blockdays.json")).key, TEST.pin.id);
+  ok.push("days: main's past day, and its newer blockdays.json, stay");
+  // An older Worker version wrote for main meanwhile: its lease is raised from what is stored.
+  NOW += 10; const e = await signed("network.json", { generated_unix: NOW });
+  disk.set("e:network.json", { gen: NOW, seq: NOW, text: e });
+  disk.set("e:chain.json", { gen: NOW, seq: NOW, text: await signed("chain.json", { generated_unix: NOW, head: { height: 1, time: (NOW - 60) * 1000 } }) }); restartObject(); resetIsolate();
+  NOW += 60; assert.equal(await post(await run(BK, NOW)), 423); ok.push("rollback and redeploy: main is known to be alive");
+}
+
+// ---- after the hand-back, main's signature returns to files whose content did not change ----
+{
+  const BK = await makeKey(), P2 = [...PINS, { ...BK.pin, backup: true }];
+  const batch = async (who, gen, v) => body([["network.json", await signed("network.json", { generated_unix: gen }, who)], ["validators.json", await signed("validators.json", v, who)]]);
+  const by = async () => { resetIsolate(); return JSON.parse(await (await GET("validators.json", P2)).text()).key; };
+  NOW += 90000; const A = { cycle_day: 20812, a: 1 };
+  await check("resign: the backup publishes", await POST(await batch(BK, NOW, A), P2), 204);
+  assert.equal(await by(), BK.pin.id);
+  NOW += 60; await check("resign: main returns, same content", await POST(await batch(TEST, NOW, A), P2), 204);
+  assert.equal(await by(), TEST.pin.id); ok.push("resign: main's signature is served");
+  const old = await signed("validators.json", { cycle_day: 20812, a: 0 });
+  resetIsolate(); await check("resign: it lends no clock to an old file", await POST(body([["validators.json", old]]), P2), 409);
+}
+
+// ---- a public envelope written differently lends its clock to nothing (audit of 23 Dec 2026) ----
+{
+  resetIsolate(); restartObject(); NOW += 3600;
+  const read = async (name) => (await GET(name)).text();
+  const net = (gen) => signed("network.json", { generated_unix: gen });
+  const oldVals = await signed("validators.json", { day: "old" }), newVals = await signed("validators.json", { day: "new" });
+  await check("clock: an old day", await POST(body([["network.json", await net(NOW - 1200)], ["validators.json", oldVals]])), 204);
+  const cur = await net(NOW);
+  await check("clock: the new day", await POST(body([["network.json", cur], ["validators.json", newVals]])), 204);
+  const spaced = " " + cur.replace('{"', '{ "');
+  const e = JSON.parse(cur);
+  const reordered = JSON.stringify({ sig: e.sig, payload: e.payload, name: e.name, key: e.key, format: e.format, alg: e.alg });
+  // (r, n - s) is as valid as (r, s): the same payload under other signature bytes.
+  const der = Buffer.from(e.sig, "base64"), rl = der[3], r = der.subarray(4, 4 + rl), sv = der.subarray(6 + rl);
+  const N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+  let h = (N - BigInt("0x" + sv.toString("hex"))).toString(16); if (h.length % 2) h = "0" + h; if (parseInt(h.slice(0, 2), 16) & 0x80) h = "00" + h;
+  const s2 = Buffer.from(h, "hex");
+  const flipped = JSON.stringify({ ...e, sig: Buffer.concat([Buffer.from([0x30, 4 + r.length + s2.length, 2, r.length]), r, Buffer.from([2, s2.length]), s2]).toString("base64") });
+  for (const [what, env2] of [["spaced", spaced], ["reordered", reordered], ["other signature bytes", flipped]]) {
+    await check("clock: the current network.json, " + what + ", alone = nothing to do", await POST(body([["network.json", env2]])), 204);
+    await check("clock: the current network.json, " + what + ", with an old validators.json = 409", await POST(body([["network.json", env2], ["validators.json", oldVals]])), 409);
+  }
+  resetIsolate();
+  assert.equal(await read("validators.json"), newVals); assert.equal(await read("network.json"), cur);
+  ok.push("clock: the stored files did not change");
+}
+
 console.log(ok.map((x) => "ok  " + x).join("\n"));
 console.log(`\n${ok.length} checks passed`);

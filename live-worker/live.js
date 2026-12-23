@@ -16,6 +16,10 @@ export const PINNED = Object.freeze([
   Object.freeze({ id: "9fc874c0f34c3d51", spki: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbrnqtEOB9jtiry03n6Z3xJU3lTKapz1ONhc1Ayyw+pu5zhqVK1tgKL9u+988A6xEJB6AMk8VY/rOhNIDLd6AIQ==" }),
   Object.freeze({ id: "04f3b06b89f126a7", spki: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASwFg+OUTtwfCWFHY8zlhpCF+imNGvigUAyNCzcKUc71DYtiXk1GFt7oXNyS1RJoI5ks3N3bh8cFF/4rITOM9g==" }),
 ]);
+// The backup collector's own key gets a pin with `backup: true` (data-worker/data.js explains it).
+// Here the backup is taken only when main's newest envelope is over MAIN_SILENT_S old; main takes
+// over again with its next one.
+export const MAIN_SILENT_S = 90;
 export const NAME = "live.json";
 const PATH = "/v1/live";
 const MAX_BODY = 64 * 1024;
@@ -39,8 +43,9 @@ const nowS = () => Math.floor(Date.now() / 1000);
 //  memo     the latest envelope read or stored, reused for MEMO_MS so a burst of GETs costs one
 //           Durable Object request. The 5-minute staleness is still checked on every GET.
 let lastGen = 0;
+let lastMain = 0;                               // the newest of main's the store has seen, taken or not
 let memo = null;                    // { at: ms, gen, text }
-export function resetIsolate() { lastGen = 0; memo = null; }   // tests: a fresh isolate
+export function resetIsolate() { lastGen = 0; lastMain = 0; memo = null; }   // tests: a fresh isolate
 
 // `pins` is PINNED in production (worker.js passes nothing else). Only test.mjs adds a key.
 export async function handle(req, env, pins = PINNED) {
@@ -70,15 +75,19 @@ export async function handle(req, env, pins = PINNED) {
     const gen = p.generated_unix;
     if (!Number.isSafeInteger(gen) || gen <= 0) throw new Refused(400, "generated_unix");
     if (nowS() - gen > PAST_S || gen - nowS() > FUTURE_S) throw new Refused(422, "clock");
-    if (gen <= lastGen) return empty(409);
+    const by = pins.find((k) => k.id === JSON.parse(text).key).backup ? "backup" : "main";
+    // Main's own clock always reaches the store (once), even behind the backup's: that is how it
+    // comes back (a refusal here would keep it looking silent).
+    if (gen <= (by === "main" ? lastMain : lastGen)) return empty(409);
     let res;
-    try { res = await store(env).fetch("https://live/put", { method: "POST", headers: { "x-gen": String(gen) }, body: text }); }
+    try { res = await store(env).fetch("https://live/put", { method: "POST", headers: { "x-gen": String(gen), "x-by": by, "x-now": String(nowS()) }, body: text }); }
     catch { return empty(503); }
+    if (by === "main" && (res.status === 204 || res.status === 409)) lastMain = gen;
     if (res.status === 204) {
       lastGen = gen;
       memo = { at: Date.now(), gen, text };
     }
-    return empty(res.status === 204 ? 204 : res.status === 409 ? 409 : 503);
+    return empty(res.status === 204 ? 204 : res.status === 409 || res.status === 423 ? res.status : 503);
   } catch (e) {
     return empty(e instanceof Refused ? e.status : 400);
   }
@@ -116,10 +125,19 @@ export class LiveStore {
     if (path === "/put" && req.method === "POST") {
       const gen = Number(req.headers.get("x-gen"));
       const text = await req.text();
-      if (!Number.isSafeInteger(gen)) return new Response(null, { status: 400 });
+      const by = req.headers.get("x-by"), now = Number(req.headers.get("x-now"));
+      if (!Number.isSafeInteger(gen) || !Number.isSafeInteger(now) || !["main", "backup"].includes(by)) return new Response(null, { status: 400 });
       const cur = await this.load();
-      if (cur && gen <= cur.gen) return new Response(null, { status: 409 });
-      this.cur = { gen, text };                   // set before awaiting: a racing POST sees it
+      if (cur && gen <= cur.gen) {
+        if (by === "main" && gen > (cur.mainGen ?? cur.gen)) {      // the backup is ahead: noted, so it stops now
+          this.cur = { ...cur, mainGen: gen };
+          await this.state.storage.put("cur", this.cur);
+        }
+        return new Response(null, { status: 409 });
+      }
+      const mainGen = by === "main" ? gen : cur ? cur.mainGen ?? cur.gen : 0;   // stored before: main's
+      if (by === "backup" && now - mainGen <= MAIN_SILENT_S) return new Response(null, { status: 423 });
+      this.cur = { gen, text, mainGen };                   // set before awaiting: a racing POST sees it
       await this.state.storage.put("cur", this.cur);
       return new Response(null, { status: 204 });
     }

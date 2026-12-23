@@ -17,7 +17,7 @@
     <string>/usr/bin/python3</string>
     <string>-I</string>
     <string>-B</string>
-    <string>/Users/hugofaz/Library/Application Support/6529-network-data/live.py</string>
+    <string>/Users/YOU/Library/Application Support/6529-network-data/live.py</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -25,9 +25,9 @@
     <key>TZ</key><string>UTC</string>
     <key>LIVE_URL</key><string>https://monitor6529-live.casanua.workers.dev/v1/live</string>
     <!-- Its own temp folder (live.py makes it, mode 700): signing temp files never go to a shared /tmp. -->
-    <key>TMPDIR</key><string>/Users/hugofaz/Library/Application Support/6529-network-data/tmp-live/</string>
+    <key>TMPDIR</key><string>/Users/YOU/Library/Application Support/6529-network-data/tmp-live/</string>
     <!-- live.py cuts this log to its last 64 KB when it passes 1 MB (same path as below). -->
-    <key>LIVE_LOG</key><string>/Users/hugofaz/Claude Servers/6529 Validator monitor/6529-live.log</string>
+    <key>LIVE_LOG</key><string>/Users/YOU/Library/Logs/6529-live.log</string>
   </dict>
   <key>StartInterval</key><integer>30</integer>
   <key>RunAtLoad</key><true/>
@@ -35,7 +35,7 @@
   <key>ProcessType</key><string>Background</string>
   <key>LowPriorityIO</key><true/>
   <key>Nice</key><integer>10</integer>
-  <key>StandardOutPath</key><string>/Users/hugofaz/Claude Servers/6529 Validator monitor/6529-live.log</string>
-  <key>StandardErrorPath</key><string>/Users/hugofaz/Claude Servers/6529 Validator monitor/6529-live.log</string>
+  <key>StandardOutPath</key><string>/Users/YOU/Library/Logs/6529-live.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/6529-live.log</string>
 </dict>
 </plist>
