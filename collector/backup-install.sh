@@ -24,18 +24,30 @@ if [ -f "$AGENTS/casa.nua.6529-network-data.plist" ]; then
   stop "este Mac é o coletor PRINCIPAL. O backup tem de ficar em outro Mac."
 fi
 say "1/6  Conferindo o Mac ($(uname -m), macOS $(sw_vers -productVersion))"
-if ! /usr/bin/xcode-select -p >/dev/null 2>&1; then
-  /usr/bin/xcode-select --install >/dev/null 2>&1 || true
-  stop "falta um componente da Apple (Command Line Tools). Aceite a janela que abriu, espere terminar e rode este comando de novo."
-fi
-/usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null \
-  || stop "o Python da Apple neste Mac é antigo ($(/usr/bin/python3 --version 2>&1)). Atualize as Command Line Tools em Ajustes > Atualização de Software e rode de novo."
+# Python: the one from python.org if it is installed, else Apple's. Apple's /usr/bin/python3 is only
+# a stub that opens an install window when the Command Line Tools are missing, so it is not touched then.
+PYBIN=""
+for p in /Library/Frameworks/Python.framework/Versions/3.*/bin/python3 /usr/bin/python3; do
+  [ -x "$p" ] || continue
+  if [ "$p" = /usr/bin/python3 ] && ! /usr/bin/xcode-select -p >/dev/null 2>&1; then continue; fi
+  if "$p" -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then PYBIN="$p"; break; fi
+done
+[ -n "$PYBIN" ] || stop "falta o Python neste Mac. Não precisa do Xcode: baixe o instalador para macOS em https://www.python.org/downloads/ , instale e rode este comando de novo."
+echo "     Python: $PYBIN ($("$PYBIN" --version 2>&1))"
+# python.org's Python brings no list of certificate authorities; macOS keeps one here.
+[ -f /etc/ssl/cert.pem ] || stop "falta o arquivo /etc/ssl/cert.pem do macOS."
+export SSL_CERT_FILE=/etc/ssl/cert.pem
 
 say "2/6  Copiando os programas"
 umask 077
 mkdir -p "$DEST/state/data" "$DEST/tmp-live" "$AGENTS"
 chmod 700 "$DEST"
-if git -C "$DEST" rev-parse --is-inside-work-tree >/dev/null 2>&1; then stop "a pasta de destino está dentro de um repositório git."; fi
+# Not with git: on a Mac without the Command Line Tools that command opens Apple's install window.
+d="$DEST"
+while [ "$d" != / ] && [ -n "$d" ]; do
+  [ ! -e "$d/.git" ] || stop "a pasta de destino está dentro de um repositório git."
+  d="$(dirname "$d")"
+done
 # From here to the end the jobs are off; if anything below stops this script, the ones that were
 # installed before come back on.
 DONE=0
@@ -46,6 +58,7 @@ again() {
 }
 trap again EXIT
 for j in $JOBS; do launchctl bootout "$U/$j" 2>/dev/null || true; done
+printf '%s\n' "$PYBIN" > "$DEST/python-path"
 for f in backup-publish.sh backup.py collect.py live.py sign.py; do
   [ -f "$SRC/$f" ] || stop "falta o arquivo $f ao lado deste."
   cp "$SRC/$f" "$DEST/$f.new" && mv -f "$DEST/$f.new" "$DEST/$f"
@@ -66,7 +79,7 @@ ID="$(printf '%s' "$SPKI" | /usr/bin/openssl base64 -d -A | /usr/bin/openssl dgs
 printf '%s\n' "$ID" > "$DEST/key-id"
 
 say "4/6  Lendo o validador deste Mac"
-api="$(/usr/bin/python3 -I -B - "$DEST" <<'EOF'
+api="$("$PYBIN" -I -B - "$DEST" <<'EOF'
 import sys
 sys.path.insert(0, sys.argv[1])
 import collect
@@ -94,10 +107,11 @@ fi
 tail -1 "$DEST/first-run.log"
 
 say "6/6  Ligando (a cada 2 minutos, e sempre que o Mac iniciar sessão)"
-/usr/bin/python3 -I - "$DEST" "$AGENTS" <<'EOF'
+"$PYBIN" -I - "$DEST" "$AGENTS" "$PYBIN" <<'EOF'
 import os, plistlib, sys
-dest, agents = sys.argv[1:]
-env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TZ": "UTC", "COLLECTOR_ROLE": "backup"}
+dest, agents, py = sys.argv[1:]
+env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TZ": "UTC", "COLLECTOR_ROLE": "backup",
+       "SSL_CERT_FILE": "/etc/ssl/cert.pem"}
 def job(label, args, every, log, more):
     d = {"Label": label, "ProgramArguments": args, "RunAtLoad": True, "StartInterval": every,
          "StandardOutPath": log, "StandardErrorPath": log, "EnvironmentVariables": dict(env, **more)}
@@ -105,7 +119,7 @@ def job(label, args, every, log, more):
         plistlib.dump(d, f)
 job("casa.nua.6529-backup-data", ["/bin/bash", dest + "/backup-publish.sh"], 120, dest + "/backup.log", {})
 live = dest + "/live.log"
-job("casa.nua.6529-backup-live", ["/usr/bin/python3", "-I", "-B", dest + "/live.py"], 30, live,
+job("casa.nua.6529-backup-live", [py, "-I", "-B", dest + "/live.py"], 30, live,
     {"LIVE_LOG": live, "LIVE_URL": "https://monitor6529-live.casanua.workers.dev/v1/live", "TMPDIR": dest + "/tmp-live/"})
 EOF
 for j in $JOBS; do launchctl bootstrap "$U" "$AGENTS/$j.plist"; done

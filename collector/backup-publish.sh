@@ -8,7 +8,15 @@
 # never copied anywhere). Installed OUTSIDE any git work tree, like the main collector.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
-PY="/usr/bin/python3 -I -B"
+# The Python backup-install.sh chose: python.org's or Apple's, nothing else.
+PYBIN="$(cat "$HERE/python-path" 2>/dev/null || echo /usr/bin/python3)"
+case "$PYBIN" in
+  /usr/bin/python3) ;;
+  /Library/Frameworks/Python.framework/Versions/3.*/bin/python3) case "$PYBIN" in *" "*|*..*) echo "refusing: python-path" >&2; exit 1 ;; esac ;;
+  *) echo "refusing: python-path" >&2; exit 1 ;;
+esac
+PY="$PYBIN -I -B"
+export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/cert.pem}"
 WORKER_URL="https://monitor6529-data.casanua.workers.dev/v1/data"
 export TZ=UTC
 unset PYTHONPATH PYTHONSTARTUP PYTHONHOME || true
