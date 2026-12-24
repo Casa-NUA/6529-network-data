@@ -38,6 +38,8 @@ function int(b) {                     // minimal positive DER INTEGER
 const toDer = (raw) => { const r = int(raw.subarray(0, 32)), s = int(raw.subarray(32)); return Uint8Array.from([0x30, r.length + s.length, ...r, ...s]); };
 // The envelope sign.py would write (sorted keys, compact), signed by `by`.
 async function signed(name, payloadObj, by = TEST, { key = by.pin.id, as = name } = {}) {
+  // Every network.json says how much of the network its node knows, unless a test says otherwise.
+  if (name === "network.json" && typeof payloadObj === "object" && Number.isSafeInteger(payloadObj?.generated_unix)) payloadObj = { next_accounts: 400, latest_final_day: 20810, ...payloadObj };
   const payload = typeof payloadObj === "string" ? payloadObj : JSON.stringify(payloadObj);
   const raw = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, by.kp.privateKey, new TextEncoder().encode(as + "\n" + payload)));
   return JSON.stringify({ alg: "ECDSA-P256-SHA256", format: 2, key, name, payload, sig: Buffer.from(toDer(raw)).toString("base64") });
@@ -303,6 +305,38 @@ assert.equal(await text("releases.json"), rel1); ok.push("GET releases.json is b
 await check("an older releases.json = 409", await POST(body([await net(), ["releases.json", await signed("releases.json", { generated_unix: NOW - 100, feed: { format: 1, sequence: 1 } })]])), 409);
 await check("releases.json signed as network.json = 403", await POST(body([["releases.json", await signed("releases.json", { generated_unix: NOW + 1 }, TEST, { as: "network.json" })]])), 403);
 assert.equal(await text("releases.json"), rel1); ok.push("refused releases.json changed nothing");
+
+// ---- a backup whose node knows only part of the network never publishes --------------------
+{
+  const BK = await makeKey(), P2 = [...PINS, { ...BK.pin, backup: true }];
+  const run = async (who, view = {}, lag = 60) => { resetIsolate(); return POST(body([
+    ["network.json", await signed("network.json", { generated_unix: NOW, ...view }, who)],
+    ["chain.json", await signed("chain.json", { generated_unix: NOW, head: { time: (NOW - lag) * 1000 } }, who)]]), P2); };
+  NOW += 7200;
+  await check("whole: main writes", await run(TEST, { next_accounts: 442, latest_final_day: 20810 }), 204);
+  NOW += 700; restartObject();
+  await check("whole: 159 of 442 accounts, main silent = 423", await run(BK, { next_accounts: 159, latest_final_day: 20810 }), 423);
+  NOW += 60; await check("whole: no certified day for a month = 423", await run(BK, { next_accounts: 442, latest_final_day: 20780 }), 423);
+  NOW += 60; await check("whole: two days behind = 423", await run(BK, { next_accounts: 442, latest_final_day: 20808 }), 423);
+  NOW += 60; await check("whole: says nothing about itself = 423", await run(BK, { next_accounts: null, latest_final_day: undefined }), 423);
+  NOW += 60; await check("whole: just under nine tenths = 423", await run(BK, { next_accounts: 397, latest_final_day: 20810 }), 423);
+  NOW += 60; await check("whole: nine tenths, one day behind, writes", await run(BK, { next_accounts: 398, latest_final_day: 20809 }), 204);
+  NOW += 60; await check("whole: it shrinks while it holds the pen = 423", await run(BK, { next_accounts: 200, latest_final_day: 20810 }), 423);
+  // Main stuck (its head 5000 s old), the backup alive but partial: main must not be shut out.
+  NOW += 60; await check("whole: main stuck beside a partial backup still writes", await run(TEST, { next_accounts: 442 }, 5000), 204);
+  NOW += 60; await check("whole: that backup is still refused = 423", await run(BK, { next_accounts: 159 }), 423);
+  NOW += 60; await check("whole: a run of main that doesn't say keeps its last count", await run(TEST, { next_accounts: null, latest_final_day: null }, 5000), 204);
+  NOW += 700; await check("whole: so a partial backup is still refused = 423", await run(BK, { next_accounts: 159 }), 423);
+  NOW += 60; await check("whole: and a whole one writes", await run(BK, { next_accounts: 442 }), 204);
+  NOW += 60; await check("partial: main comes back knowing 159 of 442 = 423", await run(TEST, { next_accounts: 159 }), 423);
+  NOW += 60; await check("partial: the whole backup goes on", await run(BK, { next_accounts: 442 }), 204);
+  NOW += 60; await check("partial: main with no certified day for a week = 423", await run(TEST, { next_accounts: 442, latest_final_day: 20803 }), 423);
+  NOW += 60; await check("partial: main, whole again, has the pen back", await run(TEST, { next_accounts: 440 }), 204);
+  NOW += 60; await check("partial: the backup steps down = 423", await run(BK, { next_accounts: 442 }), 423);
+  NOW += 60; await check("partial: main partial again, the backup takes over from the next round", await run(TEST, { next_accounts: 159 }), 423);
+  NOW += 60; await check("partial: it does", await run(BK, { next_accounts: 442 }), 204);
+  NOW += 700; await check("partial: the backup silent, main writes what it has", await run(TEST, { next_accounts: 159 }), 204);
+}
 
 // ---- failover between the main and the backup collector -----------------------------------
 {

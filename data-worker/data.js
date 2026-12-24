@@ -9,18 +9,24 @@
 // The signature is the only credential. Nothing is logged (no console calls, observability off);
 // the caller's address is used only for the rate limits and is never stored.
 
-// The collector's signing key and the reserve kept offline (the same two the apps pin):
+// The collector's signing key, the reserve kept offline, and the backup collector's own key:
 // id = first 16 hex digits of SHA-256 of the key's DER SubjectPublicKeyInfo, recomputed below.
 export const PINNED = Object.freeze([
   Object.freeze({ id: "9fc874c0f34c3d51", spki: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbrnqtEOB9jtiry03n6Z3xJU3lTKapz1ONhc1Ayyw+pu5zhqVK1tgKL9u+988A6xEJB6AMk8VY/rOhNIDLd6AIQ==" }),
   Object.freeze({ id: "04f3b06b89f126a7", spki: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEASwFg+OUTtwfCWFHY8zlhpCF+imNGvigUAyNCzcKUc71DYtiXk1GFt7oXNyS1RJoI5ks3N3bh8cFF/4rITOM9g==" }),
+  Object.freeze({ id: "1a824f4c0d43edfe", spki: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5WONT3Z6B5/WppROtuMekVryv9m6o/7Mfq3jHJKePsK/rpsmN8Lhfaf+AjXHIz8y9nu3hA6p9vFXP7Jap4Y2mQ==", backup: true }),
 ]);
 // The backup collector (another machine, place and network) signs with its OWN key, made there and
 // never copied. Its pin carries `backup: true`: what it signs is taken only while the main
-// collector is silent or stuck (failover, see DataStore). It is added to PINNED above once made.
+// collector is silent or stuck (failover, see DataStore).
 export const MAIN_SILENT_S = 600;     // main's newest network.json older than this: the backup may write
 export const HEAD_BEHIND_S = 600;     // a chain head this far behind the other collector's: a stuck node
 const HEAD_AHEAD_S = 300;
+// The backup's node must know (almost) the network main's last knew. A node that was off for weeks
+// follows the chain again within hours and still misses most accounts' authorizations: seen on
+// 24 Dec 2026, 159 of 442 accounts and no certified day since it stopped.
+export const WHOLE = 0.9;             // of the accounts in main's newest network.json
+const FINAL_DAYS = 1;                 // its latest certified day: at most this far behind main's
 // The names published under docs/data/signed/ (sign.py). cycles/index.json is published too,
 // so it is allowed beside the spec's list (an unlisted name would refuse the whole batch).
 const NAMES = [
@@ -161,12 +167,26 @@ const dayOf = (name) => { const m = /^(days|cycles)\/(\d{5})\.json$/.exec(name);
 // newest network.json generated_unix it signed (`gen`) and the chain head it last reported (`head`,
 // ms, with the chain.json generated_unix it came from, `at`). Neither can be moved by a replay.
 //  - the backup writes only while main is SILENT (its gen is over MAIN_SILENT_S old) or STUCK (its
-//    head is over HEAD_BEHIND_S behind the backup's); otherwise 423, nothing stored;
-//  - main always writes, unless it is stuck AND the backup is alive (423), so the two never take
+//    head is over HEAD_BEHIND_S behind the backup's) or PARTIAL (see `partial`); otherwise 423, nothing stored;
+//  - and only while its own view of the network is whole (WHOLE, FINAL_DAYS, from network.json's
+//    next_accounts and latest_final_day, kept in the lease as `accounts` and `final`): else 423,
+//    and it counts as no backup at all, so main keeps writing even when stuck;
+//  - main always writes, unless it is stuck, or partial beside the backup, AND the backup is alive (423), so the two never take
 //    turns; it has the pen back with its first batch whose head caught up.
 // Over an entry the OTHER collector wrote, an older file does not refuse the batch: the newer copy
 // is kept and that file is left out (x-kept; see `older`). A collector's optional file can be older than the
 // other's; the collector resends everything hourly, so it is stored once it is newer.
+const count = (n) => (Number.isSafeInteger(n) && n > 0 ? n : null);
+const viewOf = (e) => {
+  try { const p = JSON.parse(payloadOf(e.text)); return { accounts: count(p?.next_accounts), final: count(p?.latest_final_day) }; } catch { return { accounts: null, final: null }; }
+};
+// Unknown on either side is not whole: the backup waits for main's next run to say.
+const whole = (backup, main) => !!(backup.accounts && main.accounts && backup.final && main.final)
+  && backup.accounts >= WHOLE * main.accounts && backup.final >= main.final - FINAL_DAYS;
+// Main, back with a node that knows much less than a whole backup's (rebuilt, or off for weeks).
+// Unknown is not partial: main is shut out only by what it says itself.
+const partial = (main, backup) => !!(main.accounts && backup.accounts && main.accounts < WHOLE * backup.accounts)
+  || !!(main.final && backup.final && main.final < backup.final - FINAL_DAYS);
 const headOf = (e) => {
   try { const t = JSON.parse(JSON.parse(e.text).payload)?.head?.time; return Number.isSafeInteger(t) && t > 0 ? t : null; } catch { return null; }
 };
@@ -203,7 +223,12 @@ export class DataStore {
       const lease = structuredClone(await this.loadLease());
       const mine = lease[by], other = lease[by === "main" ? "backup" : "main"];
       for (const e of batch) {
-        if (e.name === "network.json" && e.gen > mine.gen) mine.gen = e.gen;
+        if (e.name === "network.json" && (e.gen > mine.gen || (e.gen === mine.gen && mine.accounts === undefined))) {
+          const v = viewOf(e);                       // main's last known view stays when a run doesn't say
+          mine.accounts = v.accounts ?? (by === "main" ? mine.accounts ?? null : null);
+          mine.final = v.final ?? (by === "main" ? mine.final ?? null : null);
+          mine.gen = e.gen;
+        }
         if (e.name === "chain.json" && e.gen > mine.at) {
           const h = headOf(e);
           mine.at = e.gen;
@@ -218,7 +243,9 @@ export class DataStore {
       }
       const behind = (a, b) => a.head !== null && b.head !== null && b.head - a.head > HEAD_BEHIND_S * 1000;
       const silent = (x) => now - x.gen > MAIN_SILENT_S;
-      if (by === "backup" ? !silent(other) && !behind(other, mine) : behind(mine, other) && !silent(other)) {
+      const ready = whole(lease.backup, lease.main);
+      const lesser = behind(lease.main, lease.backup) || partial(lease.main, lease.backup);
+      if (by === "backup" ? !ready || (!silent(other) && !lesser) : ready && lesser && !silent(other)) {
         return new Response(null, { status: 423 });
       }
       for (const e of batch) {
@@ -286,12 +313,12 @@ export class DataStore {
         const none = () => ({ gen: 0, head: null, at: 0 });
         l = { main: none(), backup: none() };
         const net = await this.load("network.json"), chain = await this.load("chain.json");
-        if (net) l.main.gen = net.gen || 0;
+        if (net) Object.assign(l.main, { gen: net.gen || 0 }, viewOf(net));
         if (chain) { l.main.at = chain.gen || 0; l.main.head = headOf(chain); }
       }
       // An older version of this Worker may have run meanwhile and written for main.
       const n = await this.load("network.json"), c = await this.load("chain.json");
-      if (n && (n.by || "main") === "main" && n.gen > l.main.gen) l.main.gen = n.gen;
+      if (n && (n.by || "main") === "main" && (n.gen > l.main.gen || (n.gen === l.main.gen && l.main.accounts === undefined))) Object.assign(l.main, { gen: n.gen }, viewOf(n));
       if (c && (c.by || "main") === "main" && c.gen > l.main.at) { l.main.at = c.gen; l.main.head = headOf(c); }
       this.lease = l;
     }

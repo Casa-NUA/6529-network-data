@@ -110,10 +110,13 @@ the SHA-256 of the public key (DER). Public keys:
 - `collector/signing-key.pub.pem`, key id `9fc874c0f34c3d51`: the key in use.
 - `collector/reserve-key.pub.pem`, key id `04f3b06b89f126a7`: a reserve key, to replace
   the first if it is lost or exposed.
+- `collector/backup-key.pub.pem`, key id `1a824f4c0d43edfe`: the backup collector's own key. That
+  machine, in a second location and on a separate network, publishes only while the main
+  collector is silent or stuck.
 
-These two files sit in the same repository as the data, so do not take the key from
-here alone: the key ids above are also built into the 6529 Validator Monitor app and
-listed in its public audit reports.
+These files sit in the same repository as the data, so do not take the key from
+here alone: the first two key ids are also built into the 6529 Validator Monitor app and
+listed in its public audit repository. App versions after 1.8 build in the third one too.
 
 To check one file:
 

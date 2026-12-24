@@ -9,7 +9,7 @@ hands it, unchanged, to the apps, which read it first and fall back to
 
 **The Worker is only a relay.** The apps verify every envelope themselves, with the same pinned
 keys and rules as today. The Worker checks it too, so nobody else can fill it. Modelled on
-`live-worker/` (same verification code, copied, and the same pins).
+`live-worker/` (same verification code, copied; it does not pin the backup collector yet).
 
 ## Endpoints
 
@@ -73,14 +73,19 @@ the two write at a time, deciding only from signed facts:
 - over a file the other collector wrote, an older copy is left out and the newer one kept; a past
   day (`days/*`) is never replaced by the other collector's copy.
 
-The backup never writes to GitHub, so during an outage GitHub keeps main's last files. Until a
-backup key is pinned, nothing changes.
+The backup never writes to GitHub, so during an outage GitHub keeps main's last files. Only app
+versions that pin the backup's key can read what it publishes; older ones use GitHub's copy.
+
+The backup is refused (423) unless its own `network.json` shows a whole view of the network: at
+least nine tenths of the accounts in main's newest one, and a latest final day at most one
+day behind it. A node that was off for weeks follows the chain long before it knows everyone.
 
 Kept: the newest 60 `days/<day>.json` and the newest 40 `cycles/<day>.json` (by day number;
 the index files are not counted); older ones are dropped in the same write that stores a batch.
 
-Pinned keys (in `data.js`, as in the apps, `push/worker.js` and `live-worker/live.js`):
-`9fc874c0f34c3d51` (active), `04f3b06b89f126a7` (reserve). The id is recomputed from the stored
+Pinned keys (in `data.js`, as in `push/worker.js` and, after 1.8, the apps; `live-worker/live.js` pins the first two):
+`9fc874c0f34c3d51` (active), `04f3b06b89f126a7` (reserve),
+`1a824f4c0d43edfe` (backup collector). The id is recomputed from the stored
 SPKI before each use. There is no setting, var or secret that adds a key: `worker.js` always
 calls `handle()` with the production pins; only `test.mjs` passes an extra test key.
 
